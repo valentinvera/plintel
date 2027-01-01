@@ -111,17 +111,20 @@ impl ProjectView {
   }
 
   fn start_session(&mut self, cx: &mut Context<Self>) {
-    let Some(agent) = &self.agent else {
+    let Some(agent) = self.agent.clone() else {
       return;
     };
     let name = agent.kind().display_name();
-    let config = agent.config(self.project.clone());
+    let project = self.project.clone();
     let generation = self.generation;
 
     cx.spawn(async move |view, cx| {
       tracing::info!("starting {name} ACP session");
       let started = cx
-        .background_spawn(async move { AcpClient::start(config) })
+        .background_spawn(async move {
+          let config = agent.config(project)?;
+          AcpClient::start(config).map_err(|error| error.to_string())
+        })
         .await;
       let (client, mut stream) = match started {
         Ok(started) => started,

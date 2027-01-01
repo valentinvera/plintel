@@ -3,7 +3,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 mod runner;
-pub use runner::CommandRunner;
+pub use runner::{CommandRunner, InstallError, install_adapter, probe_version};
 
 use runner::SystemCommandRunner;
 
@@ -143,6 +143,18 @@ fn detect_one(env: &DetectEnv, kind: AgentKind) -> Detection {
     version,
     adapter,
   }
+}
+
+/// Locate Bun in the same directories as agent binaries, without invoking a shell.
+pub fn find_bun() -> Option<PathBuf> {
+  let dirs = system_search_dirs();
+  #[cfg(windows)]
+  return dirs
+    .iter()
+    .map(|dir| dir.join("bun.exe"))
+    .find(|path| is_executable(path));
+  #[cfg(not(windows))]
+  find_executable(&dirs, "bun")
 }
 
 fn system_search_dirs() -> Vec<PathBuf> {

@@ -1,14 +1,17 @@
 //! The desktop entry point for choosing a project and checking local agents.
 
+use std::collections::HashSet;
 use std::io;
 use std::path::{Path, PathBuf};
 
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
-use plintel_agents::{AdapterStatus, AgentKind, DetectEnv, Detection, detect_all};
+use plintel_agents::{
+  AdapterStatus, AgentKind, DetectEnv, Detection, detect_all, find_bun, install_adapter,
+};
 use plintel_app::agent_launch::{AgentLaunch, choose_agent, launchable_agents};
 use plintel_app::recent_projects::RecentProjects;
-use plintel_ui::components::button::{Button, ButtonVariant};
+use plintel_ui::components::button::{Button, ButtonSize, ButtonVariant};
 use plintel_ui::components::scroll_area::ScrollArea;
 use plintel_ui::components::tabs::{Tab, Tabs};
 use plintel_ui::components::tooltip::Tooltip;
@@ -23,12 +26,54 @@ pub(super) enum StartScreenEvent {
 
 impl EventEmitter<StartScreenEvent> for StartScreen {}
 
+#[derive(Default)]
+struct AdapterInstalls {
+  bun: Option<PathBuf>,
+  active: Option<AgentKind>,
+  failed: HashSet<AgentKind>,
+}
+
+impl AdapterInstalls {
+  fn disabled(&self) -> bool {
+    self.bun.is_none() || self.active.is_some()
+  }
+
+  fn begin(&mut self, kind: AgentKind) -> Option<PathBuf> {
+    if self.disabled() {
+      return None;
+    }
+    self.active = Some(kind);
+    self.failed.remove(&kind);
+    self.bun.clone()
+  }
+
+  fn fail(&mut self) {
+    if let Some(kind) = self.active.take() {
+      self.failed.insert(kind);
+    }
+  }
+
+  fn scanned(&mut self, bun: Option<PathBuf>, agents: &[(AgentKind, Detection)]) {
+    self.bun = bun;
+    // A successful Bun exit still needs a discoverable adapter.
+    for (kind, detection) in agents {
+      if !needs_adapter(detection) {
+        self.failed.remove(kind);
+      } else if self.active == Some(*kind) {
+        self.failed.insert(*kind);
+      }
+    }
+    self.active = None;
+  }
+}
+
 pub(super) struct StartScreen {
   theme: ThemeTokens,
   home: Option<PathBuf>,
   agents: Option<Vec<(AgentKind, Detection)>>,
   launchable: Vec<AgentLaunch>,
   picked_agent: Option<AgentKind>,
+  installs: AdapterInstalls,
   recent: Option<io::Result<RecentProjects>>,
   current: Option<PathBuf>,
   pending_open: Option<PathBuf>,
@@ -40,19 +85,7 @@ pub(super) struct StartScreen {
 
 impl StartScreen {
   pub(super) fn new(mode: ThemeMode, cx: &mut Context<Self>) -> Self {
-    let scan = cx.background_spawn(async { detect_all(&DetectEnv::from_system()) });
-    cx.spawn(async move |view, cx| {
-      let agents = scan.await;
-      let _ = view.update(cx, |this, cx| {
-        this.launchable = launchable_agents(&agents);
-        this.agents = Some(agents);
-        if let Some(path) = this.pending_open.take() {
-          this.open_project(path, cx);
-        }
-        cx.notify();
-      });
-    })
-    .detach();
+    Self::scan_agents(cx);
 
     let load = cx.background_spawn(async { RecentProjects::load() });
     cx.spawn(async move |view, cx| {
@@ -82,6 +115,7 @@ impl StartScreen {
       agents: None,
       launchable: Vec::new(),
       picked_agent: None,
+      installs: AdapterInstalls::default(),
       recent: None,
       current: None,
       pending_open: None,
@@ -90,6 +124,46 @@ impl StartScreen {
       pending_save: None,
       save_failed: false,
     }
+  }
+
+  fn scan_agents(cx: &mut Context<Self>) {
+    let scan = cx.background_spawn(async { (detect_all(&DetectEnv::from_system()), find_bun()) });
+    cx.spawn(async move |view, cx| {
+      let (agents, bun) = scan.await;
+      let _ = view.update(cx, |this, cx| {
+        this.installs.scanned(bun, &agents);
+        this.launchable = launchable_agents(&agents);
+        this.picked_agent = this
+          .picked_agent
+          .filter(|kind| this.launchable.iter().any(|agent| agent.kind() == *kind));
+        this.agents = Some(agents);
+        if let Some(path) = this.pending_open.take() {
+          this.open_project(path, cx);
+        }
+        cx.notify();
+      });
+    })
+    .detach();
+  }
+
+  fn install(&mut self, kind: AgentKind, cx: &mut Context<Self>) {
+    let Some(bun) = self.installs.begin(kind) else {
+      return;
+    };
+    cx.notify();
+    let install = cx.background_spawn(async move { install_adapter(&bun, kind) });
+    cx.spawn(async move |view, cx| {
+      let result = install.await;
+      let _ = view.update(cx, |this, cx| {
+        if result.is_ok() {
+          Self::scan_agents(cx);
+        } else {
+          this.installs.fail();
+          cx.notify();
+        }
+      });
+    })
+    .detach();
   }
 
   fn open_folder(&mut self, cx: &mut Context<Self>) {
@@ -207,7 +281,7 @@ impl StartScreen {
           div().flex().flex_col().children(
             agents
               .iter()
-              .map(|(kind, result)| self.agent_row(*kind, result)),
+              .map(|(kind, result)| self.agent_row(*kind, result, cx)),
           ),
         )
       })
@@ -247,8 +321,12 @@ impl StartScreen {
       )
   }
 
-  fn agent_row(&self, kind: AgentKind, detection: &Detection) -> AnyElement {
-    let (status, color) = if is_ready(detection) {
+  fn agent_row(&self, kind: AgentKind, detection: &Detection, cx: &Context<Self>) -> Stateful<Div> {
+    let name = kind.display_name();
+    let id = kind.binary_name();
+    let (status, color) = if self.installs.active == Some(kind) {
+      ("Installing…", self.theme.warning)
+    } else if is_ready(detection) {
       ("Ready", self.theme.success)
     } else if matches!(detection, Detection::Missing) {
       ("Not installed", self.theme.muted_foreground)
@@ -256,37 +334,78 @@ impl StartScreen {
       ("Needs adapter", self.theme.warning)
     };
 
-    let row = div()
-      .id(kind.binary_name())
+    let mut group = div()
+      .id(id)
       .role(Role::Group)
-      .aria_label(format!("{}, {status}", kind.display_name()))
+      .aria_label(format!("{name}, {status}"))
+      .flex()
+      .flex_col()
+      .gap_1()
+      .py_1p5();
+    let row = div()
       .flex()
       .items_center()
       .gap_2()
-      .py_1p5()
       .child(div().size_2().flex_shrink_0().rounded_full().bg(color))
       .child(
         div()
           .flex_shrink_0()
           .font_weight(FontWeight::MEDIUM)
-          .child(kind.display_name()),
+          .child(name),
       );
     let label = self.detail(status).flex_shrink_0();
     let Detection::Installed { version, path, .. } = detection else {
-      return row.child(div().flex_1()).child(label).into_any_element();
+      let command = match kind {
+        AgentKind::Codex => "bun add -g @openai/codex",
+        AgentKind::ClaudeCode => "curl -fsSL https://claude.ai/install.sh | bash",
+        AgentKind::OpenCode => "curl -fsSL https://opencode.ai/install | bash",
+      };
+      return group
+        .child(row.child(div().flex_1()).child(label))
+        .child(self.install_hint(command));
     };
 
     let version = version.as_deref().unwrap_or("Version unavailable");
-    let row = row
-      .aria_description(format!("{version}, {}", path.display()))
+    let mut row = row
       .child(self.detail(version.to_owned()).flex_1())
       .child(label);
-    Tooltip::new(
-      format!("{}-path", kind.binary_name()),
-      path.display().to_string(),
-    )
-    .child(row)
-    .into_any_element()
+    let adapter = kind.adapter().filter(|_| needs_adapter(detection));
+    let failed = self.installs.failed.contains(&kind);
+    if adapter.is_some() {
+      row = row.child(
+        Button::new(format!("install-{id}"))
+          .variant(ButtonVariant::Outline)
+          .size(ButtonSize::Xs)
+          .label(if failed { "Retry" } else { "Install" })
+          .aria_label(format!("Install {name} adapter"))
+          .disabled(self.installs.disabled())
+          .on_click(cx.listener(move |this, _, _, cx| this.install(kind, cx))),
+      );
+    }
+    group = group
+      .aria_description(format!("{version}, {}", path.display()))
+      .child(Tooltip::new(format!("{id}-path"), path.display().to_string()).child(row));
+    if let Some(adapter) = adapter {
+      if self.installs.bun.is_none() {
+        group = group.child(self.install_hint(format!(
+          "Install bun, then run `bun add -g {}`",
+          adapter.package
+        )));
+      } else if failed {
+        group = group.child(self.error(
+          format!("install-error-{id}"),
+          format!("Couldn't install the {name} adapter."),
+        ));
+      }
+    }
+    group
+  }
+
+  fn install_hint(&self, text: impl Into<SharedString>) -> Div {
+    div()
+      .text_sm()
+      .text_color(self.theme.muted_foreground)
+      .child(text.into())
   }
 
   fn render_projects(&self, cx: &Context<Self>) -> Div {
@@ -389,11 +508,12 @@ impl StartScreen {
       .aria_label(text)
   }
 
-  fn error(&self, id: &'static str, message: &'static str) -> Stateful<Div> {
+  fn error(&self, id: impl Into<ElementId>, message: impl Into<SharedString>) -> Stateful<Div> {
+    let message = message.into();
     div()
       .id(id)
       .role(Role::Status)
-      .aria_label(message)
+      .aria_label(message.clone())
       .text_sm()
       .text_color(self.theme.destructive)
       .child(message)
@@ -406,6 +526,16 @@ fn display_path(path: &Path, home: Option<&Path>) -> String {
     Some(relative) => Path::new("~").join(relative).display().to_string(),
     None => path.display().to_string(),
   }
+}
+
+fn needs_adapter(detection: &Detection) -> bool {
+  matches!(
+    detection,
+    Detection::Installed {
+      adapter: AdapterStatus::Missing,
+      ..
+    }
+  )
 }
 
 fn is_ready(detection: &Detection) -> bool {
@@ -474,7 +604,48 @@ mod tests {
 
   use plintel_agents::{AdapterStatus, Detection};
 
-  use super::{display_path, is_ready};
+  use plintel_agents::AgentKind::{ClaudeCode, Codex};
+
+  use super::{AdapterInstalls, display_path, is_ready};
+
+  #[test]
+  fn installs_require_bun_and_block_other_installs_until_finished() {
+    let mut installs = AdapterInstalls::default();
+    assert!(installs.begin(Codex).is_none());
+    installs.scanned(Some("bun".into()), &[]);
+    assert!(installs.begin(Codex).is_some());
+    assert!(installs.begin(ClaudeCode).is_none());
+    installs.fail();
+    assert!(installs.failed.contains(&Codex));
+    assert!(installs.begin(Codex).is_some());
+    assert!(!installs.failed.contains(&Codex));
+  }
+
+  #[test]
+  fn rescan_confirms_each_adapter_before_clearing_its_error() {
+    let mut installs = AdapterInstalls::default();
+    let installed = |adapter| Detection::Installed {
+      path: "agent".into(),
+      version: None,
+      adapter,
+    };
+    let missing = installed(AdapterStatus::Missing);
+    let ready = installed(AdapterStatus::Installed {
+      path: "adapter".into(),
+    });
+    installs.scanned(Some("bun".into()), &[(Codex, missing.clone())]);
+    installs.begin(Codex).unwrap();
+    installs.scanned(
+      Some("bun".into()),
+      &[(Codex, missing.clone()), (ClaudeCode, missing.clone())],
+    );
+    assert!(installs.failed.contains(&Codex));
+    installs.begin(ClaudeCode).unwrap();
+    installs.scanned(Some("bun".into()), &[(Codex, missing), (ClaudeCode, ready)]);
+    assert!(installs.failed.contains(&Codex));
+    assert!(!installs.failed.contains(&ClaudeCode));
+    assert!(!installs.disabled());
+  }
 
   #[test]
   fn shortens_only_the_home_directory_and_its_descendants() {

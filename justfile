@@ -1,0 +1,57 @@
+# From root; Windows uses PowerShell, JS scripts use portable Bun Shell.
+set shell := ["bash", "-uc"]
+set windows-shell := ["powershell.exe", "-NoLogo", "-NoProfile", "-Command"]
+set indentation := "  "
+
+default:
+  @just --list
+
+dev: dev-desktop
+
+dev-desktop:
+  cargo run --locked -p plintel-app --features desktop
+
+install:
+  bun install --frozen-lockfile
+
+# Lefthook pre-commit (Ultracite + rustfmt on staged files) and commit-msg (commitlint). Needs .git.
+hooks:
+  bun run hooks
+
+check: fmt-check check-rust lint
+
+check-rust:
+  cargo check --locked --all-targets
+
+# Separate: requires native dependencies; check-rust is headless only.
+check-desktop:
+  cargo check --locked -p plintel-app --features desktop
+
+test: test-rust test-desktop
+
+test-rust:
+  cargo test --locked
+
+# Separate: requires native dependencies; runs GPUI tests (e.g. selection) behind the desktop feature.
+test-desktop:
+  cargo test --locked -p plintel-ui --features desktop
+
+fmt:
+  cargo fmt --all
+  bun run fmt
+
+fmt-check:
+  cargo fmt --all -- --check
+  bun run fmt:check
+
+lint:
+  cargo clippy --locked --all-targets -- -D warnings
+  bun run lint
+
+build:
+  cargo build --locked -p plintel-app --features desktop
+
+# Requires cargo-deny 0.22.3. 0BSD and MPL-2.0 are allowed after the 13/11/2026 review; do not widen the allowlist further without another review.
+audit:
+  cargo deny --locked check
+  bun audit

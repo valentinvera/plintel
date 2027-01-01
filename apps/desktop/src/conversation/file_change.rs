@@ -9,15 +9,15 @@ use super::display_path;
 const MAX_BYTES: usize = 256 * 1024;
 const MAX_LINES: usize = 400;
 
-/// One file on a pending permission card, ready to render without the source files.
+/// One prepared file change, ready to render without the source files.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct PermissionDiff {
+pub struct FileChange {
   pub path: String,
   pub is_new: bool,
   pub content: Arc<DiffContent>,
 }
 
-impl PermissionDiff {
+impl FileChange {
   pub(super) fn new(file: FileDiff, project_root: &Path) -> Self {
     Self {
       path: display_path(&file.path, project_root),

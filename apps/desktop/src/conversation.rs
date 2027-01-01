@@ -3,14 +3,14 @@
 //! The view owns the ACP client and transport; this module owns what changed
 //! and what the user should see.
 
-mod permission_diff;
+mod file_change;
 
-pub use permission_diff::PermissionDiff;
+pub use file_change::FileChange;
 use std::path::{Path, PathBuf};
 
 use plintel_acp::{
-  AcpEvent, PermissionOptionId, PermissionOptionKind, StopReason, ToolCallId, ToolCallStatus,
-  ToolKind,
+  AcpEvent, FileDiff, PermissionOptionId, PermissionOptionKind, StopReason, ToolCallId,
+  ToolCallStatus, ToolKind,
 };
 
 /// Guidance shown when the agent requires authentication.
@@ -79,7 +79,7 @@ pub struct PermissionCard {
   pub request_id: u64,
   pub title: String,
   pub options: Vec<PermissionChoice>,
-  pub diffs: Vec<PermissionDiff>,
+  pub diffs: Vec<FileChange>,
   pub outcome: PermissionOutcome,
 }
 
@@ -137,6 +137,7 @@ pub struct ToolCallRow {
   pub locations: Vec<PathBuf>,
   pub state: ToolCallState,
   pub command: Option<String>,
+  pub diffs: Vec<FileChange>,
 }
 
 impl ToolCallRow {
@@ -171,9 +172,11 @@ impl ToolCallRow {
         .or_else(|| self.title_target(true))
         .or_else(|| self.location_target(project_root))
     } else {
-      self
-        .location_target(project_root)
-        .or_else(|| self.title_target(false))
+      self.location_target(project_root).or_else(|| {
+        self
+          .title_target(false)
+          .filter(|title| !title.eq_ignore_ascii_case(verb))
+      })
     };
     match target {
       Some(target) => format!("{verb} {target}"),
@@ -393,6 +396,13 @@ impl Conversation {
     })
   }
 
+  fn file_changes(&self, diffs: Vec<FileDiff>) -> Vec<FileChange> {
+    diffs
+      .into_iter()
+      .map(|file| FileChange::new(file, &self.project_root))
+      .collect()
+  }
+
   fn tool_call_title(&self, id: &ToolCallId) -> Option<String> {
     self.items.iter().find_map(|item| match item {
       TranscriptItem::ToolCall(row) if &row.id == id => Some(row.label(&self.project_root)),
@@ -425,14 +435,19 @@ impl Conversation {
         status,
         locations,
         command,
+        diffs,
       } => {
         let state = ToolCallState::from_status(status);
+        let diffs = (!diffs.is_empty()).then(|| self.file_changes(diffs));
         if let Some(row) = self.tool_call_mut(&id) {
           row.title = title;
           row.kind = kind;
           row.locations = locations;
           row.state = state;
           row.command = command;
+          if let Some(diffs) = diffs {
+            row.diffs = diffs;
+          }
         } else {
           self.end_streaming_thought();
           self.items.push(TranscriptItem::ToolCall(ToolCallRow {
@@ -442,6 +457,7 @@ impl Conversation {
             locations,
             state,
             command,
+            diffs: diffs.unwrap_or_default(),
           }));
         }
         EventEffect::None
@@ -453,7 +469,11 @@ impl Conversation {
         status,
         locations,
         command,
+        diffs,
       } => {
+        let diffs = diffs
+          .filter(|diffs| !diffs.is_empty())
+          .map(|diffs| self.file_changes(diffs));
         if let Some(row) = self.tool_call_mut(&id) {
           if let Some(title) = title {
             row.title = title;
@@ -470,6 +490,9 @@ impl Conversation {
           if let Some(command) = command {
             row.command = Some(command);
           }
+          if let Some(diffs) = diffs {
+            row.diffs = diffs;
+          }
         }
         EventEffect::None
       }
@@ -480,10 +503,7 @@ impl Conversation {
         options,
         diffs,
       } => {
-        let diffs = diffs
-          .into_iter()
-          .map(|file| PermissionDiff::new(file, &self.project_root))
-          .collect();
+        let diffs = self.file_changes(diffs);
         let title = self.tool_call_title(&tool_call_id).unwrap_or(title);
         let options = options
           .into_iter()
@@ -678,6 +698,18 @@ mod tests {
     locations: Vec<PathBuf>,
     command: Option<&str>,
   ) -> AcpEvent {
+    tool_call_with_diffs(id, title, kind, status, locations, command, Vec::new())
+  }
+
+  fn tool_call_with_diffs(
+    id: &str,
+    title: &str,
+    kind: ToolKind,
+    status: ToolCallStatus,
+    locations: Vec<PathBuf>,
+    command: Option<&str>,
+    diffs: Vec<FileDiff>,
+  ) -> AcpEvent {
     AcpEvent::ToolCall {
       id: ToolCallId::new(id),
       title: title.into(),
@@ -685,6 +717,7 @@ mod tests {
       status,
       locations,
       command: command.map(str::to_owned),
+      diffs,
     }
   }
 
@@ -696,6 +729,18 @@ mod tests {
     locations: Option<Vec<PathBuf>>,
     command: Option<&str>,
   ) -> AcpEvent {
+    tool_call_update_with_diffs(id, title, kind, status, locations, command, None)
+  }
+
+  fn tool_call_update_with_diffs(
+    id: &str,
+    title: Option<&str>,
+    kind: Option<ToolKind>,
+    status: Option<ToolCallStatus>,
+    locations: Option<Vec<PathBuf>>,
+    command: Option<&str>,
+    diffs: Option<Vec<FileDiff>>,
+  ) -> AcpEvent {
     AcpEvent::ToolCallUpdate {
       id: ToolCallId::new(id),
       title: title.map(str::to_owned),
@@ -703,6 +748,7 @@ mod tests {
       status,
       locations,
       command: command.map(str::to_owned),
+      diffs,
     }
   }
 
@@ -1278,6 +1324,116 @@ mod tests {
   }
 
   #[test]
+  fn tool_call_update_sets_row_diffs_and_later_updates_without_content_keep_them() {
+    let mut conversation = started();
+    conversation.begin_prompt("Edit a file");
+    conversation.apply_event(tool_call(
+      "edit",
+      "Edit file",
+      ToolKind::Edit,
+      ToolCallStatus::InProgress,
+      vec![PathBuf::from("/project/src/main.rs")],
+      None,
+    ));
+
+    conversation.apply_event(tool_call_update_with_diffs(
+      "edit",
+      None,
+      None,
+      Some(ToolCallStatus::Completed),
+      None,
+      None,
+      Some(vec![FileDiff {
+        path: "/project/src/main.rs".into(),
+        old_text: Some("old\n".into()),
+        new_text: "new\n".into(),
+      }]),
+    ));
+    let TranscriptItem::ToolCall(row) = &conversation.items()[1] else {
+      panic!("expected a tool call row");
+    };
+    let [diff] = row.diffs.as_slice() else {
+      panic!("expected one file change");
+    };
+    assert_eq!(diff.path, "src/main.rs");
+    assert!(!diff.is_new);
+    let initial_diff = diff.clone();
+
+    conversation.apply_event(tool_call_update(
+      "edit",
+      None,
+      None,
+      Some(ToolCallStatus::Failed),
+      None,
+      None,
+    ));
+    let TranscriptItem::ToolCall(row) = &conversation.items()[1] else {
+      panic!("expected a tool call row");
+    };
+    assert_eq!(row.diffs.as_slice(), std::slice::from_ref(&initial_diff));
+
+    conversation.apply_event(tool_call_update_with_diffs(
+      "edit",
+      None,
+      None,
+      None,
+      None,
+      None,
+      Some(vec![]),
+    ));
+    let TranscriptItem::ToolCall(row) = &conversation.items()[1] else {
+      panic!("expected a tool call row");
+    };
+    assert_eq!(row.diffs.as_slice(), std::slice::from_ref(&initial_diff));
+  }
+
+  #[test]
+  fn non_empty_tool_call_and_update_diffs_replace_earlier_diffs() {
+    let mut conversation = started();
+    conversation.begin_prompt("Edit files");
+    conversation.apply_event(tool_call_with_diffs(
+      "edit",
+      "Edit files",
+      ToolKind::Edit,
+      ToolCallStatus::InProgress,
+      Vec::new(),
+      None,
+      vec![FileDiff {
+        path: "/project/one.txt".into(),
+        old_text: None,
+        new_text: "one\n".into(),
+      }],
+    ));
+    let TranscriptItem::ToolCall(row) = &conversation.items()[1] else {
+      panic!("expected a tool call row");
+    };
+    assert_eq!(row.diffs.len(), 1);
+    assert_eq!(row.diffs[0].path, "one.txt");
+
+    conversation.apply_event(tool_call_update_with_diffs(
+      "edit",
+      None,
+      None,
+      None,
+      None,
+      None,
+      Some(vec![FileDiff {
+        path: "/project/two.txt".into(),
+        old_text: Some("old\n".into()),
+        new_text: "new\n".into(),
+      }]),
+    ));
+    let TranscriptItem::ToolCall(row) = &conversation.items()[1] else {
+      panic!("expected a tool call row");
+    };
+    let [diff] = row.diffs.as_slice() else {
+      panic!("expected one replacement file change");
+    };
+    assert_eq!(diff.path, "two.txt");
+    assert!(!diff.is_new);
+  }
+
+  #[test]
   fn tool_call_labels_use_project_relative_locations_or_title() {
     let mut conversation = started();
     conversation.begin_prompt("Inspect");
@@ -1519,6 +1675,39 @@ mod tests {
   }
 
   #[test]
+  fn non_execute_title_matching_the_verb_is_not_repeated() {
+    let project_root = Path::new("/tmp/pl-scratch");
+    let mut conversation = Conversation::new(project_root);
+    conversation.begin_prompt("Inspect");
+    conversation.apply_event(tool_call(
+      "read",
+      "read",
+      ToolKind::Read,
+      ToolCallStatus::InProgress,
+      vec![PathBuf::from("/tmp/pl-scratch")],
+      None,
+    ));
+    conversation.apply_event(tool_call(
+      "edit",
+      " EDIT ",
+      ToolKind::Edit,
+      ToolCallStatus::InProgress,
+      vec![PathBuf::from("/tmp/pl-scratch")],
+      None,
+    ));
+
+    let labels = conversation
+      .items()
+      .iter()
+      .filter_map(|item| match item {
+        TranscriptItem::ToolCall(row) => Some(row.label(project_root)),
+        _ => None,
+      })
+      .collect::<Vec<_>>();
+    assert_eq!(labels, vec!["Read".to_owned(), "Edit".to_owned()]);
+  }
+
+  #[test]
   fn shell_without_details_uses_only_the_verb_and_has_no_space_before_colon() {
     let mut conversation = started();
     conversation.begin_prompt("Inspect");
@@ -1579,6 +1768,7 @@ mod tests {
         locations: Vec::new(),
         state: ToolCallState::Running,
         command: None,
+        diffs: Vec::new(),
       };
       assert_eq!(row.verb(), verb);
     }

@@ -2,6 +2,9 @@
 //!
 //! Values are shadcn/ui's official neutral palette (cssVarsV4) from
 //! https://ui.shadcn.com/r/colors/neutral.json, MIT, (c) shadcn.
+//! Success and warning use Tailwind CSS v4 emerald-500 and amber-500 from
+//! https://github.com/tailwindlabs/tailwindcss/blob/v4.0.0/packages/tailwindcss/theme.css,
+//! MIT, (c) Tailwind Labs, Inc.
 
 use gpui_kit::{Hsla, Pixels, Rgba, SharedString, px};
 
@@ -31,6 +34,8 @@ pub struct ThemeTokens {
   pub muted_foreground: Hsla,
   pub accent: Hsla,
   pub accent_foreground: Hsla,
+  pub success: Hsla,
+  pub warning: Hsla,
   pub destructive: Hsla,
   pub destructive_foreground: Hsla,
   pub border: Hsla,
@@ -75,6 +80,8 @@ impl ThemeTokens {
       muted_foreground: oklch(0.556, 0.0, 0.0, 1.0),
       accent: oklch(0.97, 0.0, 0.0, 1.0),
       accent_foreground: oklch(0.205, 0.0, 0.0, 1.0),
+      success: oklch(0.696, 0.17, 162.48, 1.0),
+      warning: oklch(0.769, 0.188, 70.08, 1.0),
       destructive: oklch(0.577, 0.245, 27.325, 1.0),
       // shadcn v4 has no destructive-foreground variable; its destructive button uses text-white.
       destructive_foreground: oklch(1.0, 0.0, 0.0, 1.0),
@@ -118,6 +125,8 @@ impl ThemeTokens {
       muted_foreground: oklch(0.708, 0.0, 0.0, 1.0),
       accent: oklch(0.269, 0.0, 0.0, 1.0),
       accent_foreground: oklch(0.985, 0.0, 0.0, 1.0),
+      success: oklch(0.696, 0.17, 162.48, 1.0),
+      warning: oklch(0.769, 0.188, 70.08, 1.0),
       destructive: oklch(0.704, 0.191, 22.216, 1.0),
       // shadcn v4 has no destructive-foreground variable; its destructive button uses text-white.
       destructive_foreground: oklch(1.0, 0.0, 0.0, 1.0),

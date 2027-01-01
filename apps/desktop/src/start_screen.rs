@@ -1,4 +1,4 @@
-//! The desktop entry point for inspecting local agents and choosing a project.
+//! The desktop entry point for choosing a project and checking local agents.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -7,7 +7,6 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use plintel_agents::{AdapterStatus, AgentKind, DetectEnv, Detection, detect_all};
 use plintel_app::recent_projects::RecentProjects;
-use plintel_ui::components::badge::{Badge, BadgeVariant};
 use plintel_ui::components::button::{Button, ButtonVariant};
 use plintel_ui::components::scroll_area::ScrollArea;
 use plintel_ui::components::tooltip::Tooltip;
@@ -15,6 +14,7 @@ use plintel_ui::theme::{ThemeMode, ThemeTokens};
 
 pub(super) struct StartScreen {
   theme: ThemeTokens,
+  home: Option<PathBuf>,
   agents: Option<Vec<(AgentKind, Detection)>>,
   recent: Option<io::Result<RecentProjects>>,
   current: Option<PathBuf>,
@@ -58,6 +58,9 @@ impl StartScreen {
 
     Self {
       theme: ThemeTokens::for_mode(mode),
+      home: std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute()),
       agents: None,
       recent: None,
       current: None,
@@ -128,81 +131,109 @@ impl StartScreen {
     }));
   }
 
-  fn render_agents(&self) -> Div {
-    let section = div()
+  fn card(&self) -> Div {
+    div()
       .flex()
       .flex_col()
       .gap_3()
-      .child(heading("agents", "Agents"));
-    match &self.agents {
-      None => section.child(self.status("detecting", "Detecting agents…")),
-      Some(agents) => section.children(
+      .p_4()
+      .rounded(self.theme.radius)
+      .border_1()
+      .border_color(self.theme.border)
+      .bg(self.theme.card)
+      .text_color(self.theme.card_foreground)
+  }
+
+  fn render_agents(&self) -> Div {
+    let summary = match &self.agents {
+      None => self.status("detecting", "Detecting…"),
+      Some(agents) => {
+        let ready = agents.iter().filter(|(_, result)| is_ready(result)).count();
+        self.status(
+          "agent-summary",
+          format!("{ready} of {} ready", agents.len()),
+        )
+      }
+    };
+    let section = self.card().child(
+      div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .child(heading("agents", "Agents"))
+        .child(summary),
+    );
+    let Some(agents) = &self.agents else {
+      return section;
+    };
+    section.child(
+      div().flex().flex_col().children(
         agents
           .iter()
           .map(|(kind, result)| self.agent_row(*kind, result)),
       ),
-    }
+    )
   }
 
-  fn agent_row(&self, kind: AgentKind, detection: &Detection) -> Stateful<Div> {
-    let (status, variant) = match detection {
-      Detection::Missing => ("Not installed", BadgeVariant::Outline),
-      Detection::Installed {
-        adapter: AdapterStatus::Missing,
-        ..
-      } => ("Adapter missing", BadgeVariant::Secondary),
-      Detection::Installed { .. } => ("Installed", BadgeVariant::Default),
+  fn agent_row(&self, kind: AgentKind, detection: &Detection) -> AnyElement {
+    let (status, color) = if is_ready(detection) {
+      ("Ready", self.theme.success)
+    } else if matches!(detection, Detection::Missing) {
+      ("Not installed", self.theme.muted_foreground)
+    } else {
+      ("Needs adapter", self.theme.warning)
     };
 
-    let mut row = div()
+    let row = div()
       .id(kind.binary_name())
       .role(Role::Group)
       .aria_label(format!("{}, {status}", kind.display_name()))
       .flex()
       .items_center()
-      .gap_3()
-      .py_1();
-    let mut info = div().flex().flex_col().flex_1().min_w_0().gap_1();
-    let name = div()
-      .font_weight(FontWeight::MEDIUM)
-      .child(kind.display_name());
-    if let Detection::Installed { version, path, .. } = detection {
-      let version = version.as_deref().unwrap_or("Version unavailable");
-      row = row.aria_description(format!("{version}, {}", path.display()));
-      info = info
-        .child(
-          div()
-            .flex()
-            .items_baseline()
-            .gap_2()
-            .child(name.flex_shrink_0())
-            .child(self.detail(version)),
-        )
-        .child(self.path_label(format!("{}-path", kind.binary_name()), path));
-    } else {
-      info = info.child(name);
-    }
-    row.child(info).child(Badge::new(status).variant(variant))
+      .gap_2()
+      .py_1p5()
+      .child(div().size_2().flex_shrink_0().rounded_full().bg(color))
+      .child(
+        div()
+          .flex_shrink_0()
+          .font_weight(FontWeight::MEDIUM)
+          .child(kind.display_name()),
+      );
+    let label = self.detail(status).flex_shrink_0();
+    let Detection::Installed { version, path, .. } = detection else {
+      return row.child(div().flex_1()).child(label).into_any_element();
+    };
+
+    let version = version.as_deref().unwrap_or("Version unavailable");
+    let row = row
+      .aria_description(format!("{version}, {}", path.display()))
+      .child(self.detail(version.to_owned()).flex_1())
+      .child(label);
+    Tooltip::new(
+      format!("{}-path", kind.binary_name()),
+      path.display().to_string(),
+    )
+    .child(row)
+    .into_any_element()
   }
 
   fn render_projects(&self, cx: &Context<Self>) -> Div {
-    let mut section = div()
-      .flex()
-      .flex_col()
-      .gap_2()
-      .child(
-        div()
-          .flex()
-          .items_center()
-          .justify_between()
-          .child(heading("projects", "Projects"))
-          .child(
-            Button::new("open-folder")
-              .label("Open folder")
-              .disabled(self.picking || self.recent.is_none())
-              .on_click(cx.listener(|this, _, _, cx| this.open_folder(cx))),
-          ),
-      )
+    let mut section = self
+      .card()
+      .child(heading("projects", "Projects"))
+      .when_some(self.current.as_deref(), |section, path| {
+        section.child(
+          div()
+            .id("current-project")
+            .role(Role::Status)
+            .aria_label(format!("Current project, {}", path.display()))
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(self.detail("Current project"))
+            .child(self.project_label(path, "current-project-path")),
+        )
+      })
       .when(self.save_failed, |section| {
         section.child(self.error("save-error", "Couldn’t save recent projects."))
       })
@@ -210,16 +241,23 @@ impl StartScreen {
         section.child(self.error("project-error", message))
       });
 
-    match &self.recent {
+    let mut open = Button::new("open-folder")
+      .label("Open folder")
+      .w_full()
+      .disabled(self.picking || self.recent.is_none())
+      .on_click(cx.listener(|this, _, _, cx| this.open_folder(cx)));
+
+    section = match &self.recent {
       None => section.child(self.status("loading", "Loading recent projects…")),
       Some(Err(_)) => section.child(self.error(
         "load-error",
         "Couldn’t load recent projects. History won’t be updated.",
       )),
       Some(Ok(recent)) if recent.paths().is_empty() => {
-        section.child(self.status("empty", "No recent projects"))
+        section.child(self.status("empty", "No recent projects yet."))
       }
       Some(Ok(recent)) => {
+        open = open.variant(ButtonVariant::Outline);
         for path in recent.paths() {
           let selected = self.current.as_ref() == Some(path);
           let variant = if selected {
@@ -234,7 +272,7 @@ impl StartScreen {
               .aria_label(format!("Open {}", path.display()))
               .w_full()
               .h_auto()
-              .py_2()
+              .py_1p5()
               .justify_start()
               .child(self.project_label(path, format!("path-{}", path.display())))
               .on_click(
@@ -244,7 +282,8 @@ impl StartScreen {
         }
         section
       }
-    }
+    };
+    section.child(open)
   }
 
   fn project_label(&self, path: &Path, id: impl Into<ElementId>) -> Div {
@@ -268,22 +307,27 @@ impl StartScreen {
   }
 
   fn path_label(&self, id: impl Into<ElementId>, path: &Path) -> Tooltip {
-    let path = path.display().to_string();
-    Tooltip::new(id, path.clone()).child(self.detail(&path).text_ellipsis_middle())
+    let display = display_path(path, self.home.as_deref());
+    Tooltip::new(id, path.display().to_string()).child(self.detail(display).text_ellipsis_middle())
   }
 
-  fn detail(&self, text: &str) -> Div {
+  fn detail(&self, text: impl Into<SharedString>) -> Div {
     div()
       .min_w_0()
       .truncate()
       .text_sm()
       .font_weight(FontWeight::NORMAL)
       .text_color(self.theme.muted_foreground)
-      .child(text.to_owned())
+      .child(text.into())
   }
 
-  fn status(&self, id: &'static str, text: &'static str) -> Stateful<Div> {
-    self.detail(text).id(id).role(Role::Status).aria_label(text)
+  fn status(&self, id: &'static str, text: impl Into<SharedString>) -> Stateful<Div> {
+    let text = text.into();
+    self
+      .detail(text.clone())
+      .id(id)
+      .role(Role::Status)
+      .aria_label(text)
   }
 
   fn error(&self, id: &'static str, message: &'static str) -> Stateful<Div> {
@@ -297,51 +341,108 @@ impl StartScreen {
   }
 }
 
+fn display_path(path: &Path, home: Option<&Path>) -> String {
+  match home.and_then(|home| path.strip_prefix(home).ok()) {
+    Some(relative) if relative.as_os_str().is_empty() => "~".to_owned(),
+    Some(relative) => Path::new("~").join(relative).display().to_string(),
+    None => path.display().to_string(),
+  }
+}
+
+fn is_ready(detection: &Detection) -> bool {
+  matches!(
+    detection,
+    Detection::Installed {
+      adapter: AdapterStatus::Installed { .. } | AdapterStatus::NotNeeded,
+      ..
+    }
+  )
+}
+
 fn heading(id: &'static str, text: &'static str) -> Stateful<Div> {
   div()
     .id(id)
     .role(Role::Heading)
     .aria_label(text)
-    .text_lg()
-    .font_weight(FontWeight::SEMIBOLD)
+    .text_sm()
+    .font_weight(FontWeight::MEDIUM)
     .child(text)
 }
 
 impl Render for StartScreen {
-  fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+  fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    let header = div()
+      .flex()
+      .flex_col()
+      .gap_1()
+      .child(self.detail("Plintel").font_weight(FontWeight::MEDIUM))
+      .child(
+        heading("title", "Open a project to start")
+          .text_2xl()
+          .font_weight(FontWeight::SEMIBOLD),
+      );
+    let column = div()
+      .flex()
+      .flex_col()
+      .w_full()
+      .max_w(rems(36.))
+      .min_w_0()
+      .gap_6()
+      .child(header)
+      .child(self.render_projects(cx))
+      .child(self.render_agents());
+
     ScrollArea::new("start-screen", "Plintel")
       .size_full()
       .bg(self.theme.background)
       .text_color(self.theme.foreground)
       .text_sm()
       .child(
-        div().flex().justify_center().child(
-          div()
-            .flex()
-            .flex_col()
-            .w_full()
-            .max_w(rems(46.))
-            .min_w_0()
-            .p_8()
-            .gap_6()
-            .child(heading("title", "Plintel").text_xl())
-            .when_some(self.current.as_deref(), |page, path| {
-              page.child(
-                div()
-                  .id("current-project")
-                  .role(Role::Status)
-                  .aria_label(format!("Current project, {}", path.display()))
-                  .flex()
-                  .flex_col()
-                  .gap_1()
-                  .child(self.detail("Current project"))
-                  .child(self.project_label(path, "current-project-path")),
-              )
-            })
-            .child(self.render_agents())
-            .child(div().border_b_1().border_color(self.theme.border))
-            .child(self.render_projects(cx)),
-        ),
+        div()
+          .flex()
+          .items_center()
+          .justify_center()
+          .min_h(window.viewport_size().height)
+          .p_6()
+          .child(column),
       )
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use std::path::Path;
+
+  use plintel_agents::{AdapterStatus, Detection};
+
+  use super::{display_path, is_ready};
+
+  #[test]
+  fn shortens_only_the_home_directory_and_its_descendants() {
+    let home = Path::new("/home/sam");
+    let project = home.join("project");
+    let sibling = Path::new("/home/samuel/project");
+    assert_eq!(display_path(home, Some(home)), "~");
+    assert_eq!(
+      display_path(&project, Some(home)),
+      Path::new("~").join("project").to_string_lossy()
+    );
+    assert_eq!(display_path(sibling, Some(home)), sibling.to_string_lossy());
+    assert_eq!(display_path(&project, None), project.to_string_lossy());
+  }
+
+  #[test]
+  fn readiness_requires_an_installed_agent_with_native_or_adapter_support() {
+    let installed = |adapter| Detection::Installed {
+      path: "agent".into(),
+      version: None,
+      adapter,
+    };
+    assert!(!is_ready(&Detection::Missing));
+    assert!(!is_ready(&installed(AdapterStatus::Missing)));
+    assert!(is_ready(&installed(AdapterStatus::NotNeeded)));
+    assert!(is_ready(&installed(AdapterStatus::Installed {
+      path: "adapter".into()
+    })));
   }
 }

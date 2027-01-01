@@ -1,0 +1,162 @@
+//! A single ACP v1 session over a child process's stdin and stdout.
+//!
+//! Start the client off the UI thread, then consume [`EventStream`] asynchronously.
+//! Commands only enqueue work. The stream ends after [`AcpEvent::Exited`].
+
+mod permissions;
+mod worker;
+
+use std::{fmt, io, path::PathBuf, sync, thread};
+
+pub use agent_client_protocol::v1::schema::{
+  AuthMethod, PermissionOption, PermissionOptionId, PermissionOptionKind, SessionId, StopReason,
+  ToolCallId, ToolCallStatus,
+};
+use futures::channel::mpsc;
+
+/// The program and arguments are passed directly to the OS, without a shell.
+pub struct AcpConfig {
+  pub program: PathBuf,
+  pub args: Vec<String>,
+  /// Absolute workspace directory supplied to `session/new`.
+  pub cwd: PathBuf,
+}
+
+/// Select an option supplied by this request, or decline to make a selection.
+#[derive(Debug, PartialEq, Eq)]
+pub enum PermissionAnswer {
+  Selected(PermissionOptionId),
+  Cancelled,
+}
+
+/// The ordered events for the lifetime of a single client.
+pub type EventStream = mpsc::UnboundedReceiver<AcpEvent>;
+
+/// Updates from one agent. Content and permission details may be sensitive.
+#[derive(Debug, PartialEq, Eq)]
+pub enum AcpEvent {
+  Initialized {
+    agent_name: Option<String>,
+    agent_version: Option<String>,
+    auth_methods: Vec<AuthMethod>,
+  },
+  SessionStarted {
+    session_id: SessionId,
+  },
+  AgentMessageChunk(String),
+  AgentThoughtChunk(String),
+  ToolCall {
+    id: ToolCallId,
+    title: String,
+    status: ToolCallStatus,
+  },
+  ToolCallUpdate {
+    id: ToolCallId,
+    status: Option<ToolCallStatus>,
+  },
+  PermissionRequested {
+    request_id: u64,
+    title: String,
+    options: Vec<PermissionOption>,
+  },
+  TurnEnded {
+    stop_reason: StopReason,
+  },
+  AuthRequired {
+    message: String,
+  },
+  Error(String),
+  Exited,
+}
+
+/// Launch and command delivery failures. Protocol errors arrive on the event stream.
+#[derive(Debug)]
+pub enum AcpError {
+  RelativeCwd,
+  Worker(io::Error),
+  LaunchFailed,
+  Closed,
+}
+
+impl fmt::Display for AcpError {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    match self {
+      Self::RelativeCwd => f.write_str("ACP requires an absolute working directory"),
+      Self::Worker(error) => write!(f, "could not start ACP worker ({error})"),
+      Self::LaunchFailed => f.write_str("could not launch ACP agent"),
+      Self::Closed => f.write_str("ACP client is closed"),
+    }
+  }
+}
+
+impl std::error::Error for AcpError {
+  fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+    match self {
+      Self::Worker(error) => Some(error),
+      _ => None,
+    }
+  }
+}
+
+enum Command {
+  Prompt(String),
+  Cancel,
+  Respond(u64, PermissionAnswer),
+}
+
+/// The sole command sender. Dropping it closes the queue and triggers shutdown.
+pub struct AcpClient {
+  commands: mpsc::UnboundedSender<Command>,
+}
+
+impl AcpClient {
+  /// Waits for process launch. Initialization and session creation run on the worker.
+  pub fn start(config: AcpConfig) -> Result<(Self, EventStream), AcpError> {
+    if !config.cwd.is_absolute() {
+      return Err(AcpError::RelativeCwd);
+    }
+
+    let (commands, receiver) = mpsc::unbounded();
+    let (events, stream) = mpsc::unbounded();
+    let (started, launch) = sync::mpsc::channel();
+    thread::Builder::new()
+      .name("plintel-acp".into())
+      .spawn(move || futures::executor::block_on(worker::run(config, receiver, events, started)))
+      .map_err(AcpError::Worker)?;
+    launch.recv().map_err(|_| AcpError::LaunchFailed)?;
+    Ok((Self { commands }, stream))
+  }
+
+  /// Enqueue a text prompt, even while the session is opening. A second prompt
+  /// before the turn finishes produces an [`AcpEvent::Error`].
+  pub fn prompt(&self, text: impl Into<String>) -> Result<(), AcpError> {
+    self.send(Command::Prompt(text.into()))
+  }
+
+  /// Cancel the current turn and all outstanding permission requests.
+  pub fn cancel(&self) -> Result<(), AcpError> {
+    self.send(Command::Cancel)
+  }
+
+  /// Answer a request using the local ID from [`AcpEvent::PermissionRequested`].
+  /// An unrecognized option cancels the request. Late answers are ignored.
+  pub fn respond_permission(
+    &self,
+    request_id: u64,
+    answer: PermissionAnswer,
+  ) -> Result<(), AcpError> {
+    self.send(Command::Respond(request_id, answer))
+  }
+
+  /// Close the command queue without blocking. Await [`AcpEvent::Exited`] for completion.
+  pub fn shutdown(&self) {
+    self.commands.close_channel();
+  }
+
+  fn send(&self, command: Command) -> Result<(), AcpError> {
+    self
+      .commands
+      .unbounded_send(command)
+      .map_err(|_| AcpError::Closed)
+  }
+}

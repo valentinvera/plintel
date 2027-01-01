@@ -8,6 +8,7 @@ pub mod bridge;
 pub mod color;
 #[cfg(feature = "desktop")]
 pub mod components;
+pub mod diff;
 #[cfg(feature = "desktop")]
 pub mod fonts;
 #[cfg(feature = "desktop")]

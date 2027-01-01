@@ -6,6 +6,7 @@
 pub mod badge;
 pub mod button;
 pub mod dialog;
+pub mod diff_view;
 pub mod input;
 pub mod markdown;
 pub mod scroll_area;

@@ -88,13 +88,23 @@ impl RenderOnce for DiffView {
         removed,
         hunks,
       } => {
+        let (added, removed) = (*added, *removed);
         let header = header
-          .child(div().text_color(tokens.success).child(format!("+{added}")))
-          .child(
-            div()
+          .when(added > 0, |header| {
+            let count = div().text_color(tokens.success).child(format!("+{added}"));
+            #[cfg(test)]
+            let count = gpui_kit::InteractiveElement::debug_selector(count, || "diff-added".into());
+            header.child(count)
+          })
+          .when(removed > 0, |header| {
+            let count = div()
               .text_color(tokens.destructive)
-              .child(format!("−{removed}")),
-          );
+              .child(format!("−{removed}"));
+            #[cfg(test)]
+            let count =
+              gpui_kit::InteractiveElement::debug_selector(count, || "diff-removed".into());
+            header.child(count)
+          });
         frame.child(header).when(!hunks.is_empty(), |frame| {
           frame.child(
             ScrollArea::new(self.id, format!("Changes to {}", self.path))
@@ -184,6 +194,37 @@ mod tests {
     assert!(hunk.top() > frame.top());
     assert!(hunk.bottom() <= frame.bottom());
     assert_eq!(hunk.size.height, px(80.));
+  }
+
+  #[gpui_kit::test]
+  fn header_omits_zero_removed_count(cx: &mut TestAppContext) {
+    cx.update(|cx| crate::init(cx, ThemeMode::Light));
+    let content = DiffContent::Hunks {
+      added: 2,
+      removed: 0,
+      hunks: vec![vec![
+        DiffLine::Added("one".into()),
+        DiffLine::Added("two".into()),
+      ]],
+    };
+    let (_, cx) = cx.add_window_view(|_, _| Host(content.into()));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("diff-added").is_some());
+    assert!(cx.debug_bounds("diff-removed").is_none());
+  }
+
+  #[gpui_kit::test]
+  fn header_omits_zero_added_count(cx: &mut TestAppContext) {
+    cx.update(|cx| crate::init(cx, ThemeMode::Light));
+    let content = DiffContent::Hunks {
+      added: 0,
+      removed: 1,
+      hunks: vec![vec![DiffLine::Removed("old".into())]],
+    };
+    let (_, cx) = cx.add_window_view(|_, _| Host(content.into()));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("diff-added").is_none());
+    assert!(cx.debug_bounds("diff-removed").is_some());
   }
 
   #[gpui_kit::test]

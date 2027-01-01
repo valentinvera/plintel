@@ -69,10 +69,29 @@ fn full_turn() {
   chunk("user_message_chunk", "ignored");
   chunk("agent_thought_chunk", "thinking");
   chunk("agent_message_chunk", "hello ");
-  update(
-    json!({"sessionUpdate":"tool_call","toolCallId":"tool","title":"List","status":"in_progress"}),
-  );
-  update(json!({"sessionUpdate":"tool_call_update","toolCallId":"tool","status":"completed"}));
+  update(json!({
+    "sessionUpdate":"tool_call",
+    "toolCallId":"tool",
+    "title":"List",
+    "kind":"search",
+    "status":"in_progress",
+    "locations":[{"path":"/workspace/src"},{"path":"/workspace/Cargo.toml"}],
+    "rawInput":{"command":"ls -la"}
+  }));
+  update(json!({
+    "sessionUpdate":"tool_call_update",
+    "toolCallId":"tool",
+    "rawInput":{"command":17}
+  }));
+  update(json!({
+    "sessionUpdate":"tool_call_update",
+    "toolCallId":"tool",
+    "title":"List files",
+    "kind":"read",
+    "status":"completed",
+    "locations":[{"path":"/workspace/src/main.rs"}],
+    "rawInput":{"command":"cat Cargo.toml"}
+  }));
   chunk("agent_message_chunk", "world");
 }
 

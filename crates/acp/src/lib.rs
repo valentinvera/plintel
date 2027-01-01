@@ -10,7 +10,7 @@ use std::{fmt, io, path::PathBuf, sync, thread};
 
 pub use agent_client_protocol::v1::schema::{
   AuthMethod, PermissionOption, PermissionOptionId, PermissionOptionKind, SessionId, StopReason,
-  ToolCallId, ToolCallStatus,
+  ToolCallId, ToolCallStatus, ToolKind,
 };
 use futures::channel::mpsc;
 
@@ -51,14 +51,22 @@ pub enum AcpEvent {
   ToolCall {
     id: ToolCallId,
     title: String,
+    kind: ToolKind,
     status: ToolCallStatus,
+    locations: Vec<PathBuf>,
+    command: Option<String>,
   },
   ToolCallUpdate {
     id: ToolCallId,
+    title: Option<String>,
+    kind: Option<ToolKind>,
     status: Option<ToolCallStatus>,
+    locations: Option<Vec<PathBuf>>,
+    command: Option<String>,
   },
   PermissionRequested {
     request_id: u64,
+    tool_call_id: ToolCallId,
     title: String,
     options: Vec<PermissionOption>,
   },

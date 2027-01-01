@@ -14,9 +14,9 @@ use plintel_acp::{
   AcpEvent, FileDiff, PermissionOptionId, PermissionOptionKind, SessionSummary, StopReason,
   ToolCallId, ToolCallStatus, ToolKind,
 };
+use plintel_agents::AgentKind;
 
-/// Guidance shown when the agent requires authentication.
-pub const AUTH_REQUIRED_MESSAGE: &str = "OpenCode needs you to sign in. Run `opencode auth login` in a terminal, then restart the session.";
+use crate::agent_launch::agent_name;
 
 /// Lifecycle state of the agent session currently shown by the view.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -32,26 +32,37 @@ pub enum SessionStatus {
   Clearing,
   /// A prompt is being answered.
   Working,
-  /// No OpenCode executable was detected.
+  /// No agent is ready to launch.
   NotInstalled,
-  /// OpenCode asked for credentials and cannot continue.
+  /// The agent asked for credentials and cannot continue.
   AuthRequired,
   /// The agent process exited.
   Exited,
 }
 
 impl SessionStatus {
-  /// Interface copy for this status.
-  pub const fn label(self) -> &'static str {
-    match self {
-      Self::Starting => "Starting OpenCode…",
-      Self::Ready => "Ready",
-      Self::Loading => "Loading session…",
-      Self::Clearing => "Clearing session…",
-      Self::Working => "Working…",
-      Self::NotInstalled => "OpenCode isn't installed.",
-      Self::AuthRequired => AUTH_REQUIRED_MESSAGE,
-      Self::Exited => "OpenCode stopped.",
+  /// Interface copy for the agent selected when opening the project.
+  pub fn label(self, agent: Option<AgentKind>) -> String {
+    let name = agent_name(agent);
+    match (self, agent) {
+      (Self::Starting, _) => format!("Starting {name}…"),
+      (Self::Ready, _) => "Ready".into(),
+      (Self::Loading, _) => "Loading session…".into(),
+      (Self::Clearing, _) => "Clearing session…".into(),
+      (Self::Working, _) => "Working…".into(),
+      (Self::NotInstalled | Self::AuthRequired, None) => "No agent is ready.".into(),
+      (Self::NotInstalled, Some(_)) => format!("{name} isn't installed."),
+      (Self::AuthRequired, Some(agent)) => {
+        let command = match agent {
+          AgentKind::OpenCode => "opencode auth login",
+          AgentKind::Codex => "codex login",
+          AgentKind::ClaudeCode => "claude auth login",
+        };
+        format!(
+          "{name} needs you to sign in. Run `{command}` in a terminal, then restart the session."
+        )
+      }
+      (Self::Exited, _) => format!("{name} stopped."),
     }
   }
 
@@ -290,7 +301,7 @@ impl Conversation {
     }
   }
 
-  /// Represents a project opened without an installed OpenCode executable.
+  /// Represents a project opened without a launchable agent.
   pub fn not_installed(project_root: impl Into<PathBuf>) -> Self {
     Self {
       project_root: project_root.into(),
@@ -679,10 +690,11 @@ mod tests {
     AcpEvent, FileDiff, PermissionOption, PermissionOptionKind, StopReason, ToolCallId,
     ToolCallStatus, ToolKind,
   };
+  use plintel_agents::AgentKind;
 
   use super::{
-    AUTH_REQUIRED_MESSAGE, Conversation, EventEffect, PermissionCard, PermissionChoice,
-    PermissionOutcome, SessionStatus, ToolCallRow, ToolCallState, TranscriptItem,
+    Conversation, EventEffect, PermissionCard, PermissionChoice, PermissionOutcome, SessionStatus,
+    ToolCallRow, ToolCallState, TranscriptItem,
   };
 
   const PROJECT_ROOT: &str = "/project";
@@ -1181,6 +1193,49 @@ mod tests {
   }
 
   #[test]
+  fn status_labels_and_login_commands_match_the_selected_agent() {
+    for (kind, name, command) in [
+      (AgentKind::Codex, "Codex", "codex login"),
+      (AgentKind::OpenCode, "OpenCode", "opencode auth login"),
+      (AgentKind::ClaudeCode, "Claude Code", "claude auth login"),
+    ] {
+      let agent = Some(kind);
+      assert_eq!(
+        SessionStatus::Starting.label(agent),
+        format!("Starting {name}…")
+      );
+      assert_eq!(
+        SessionStatus::NotInstalled.label(agent),
+        format!("{name} isn't installed.")
+      );
+      assert_eq!(
+        SessionStatus::Exited.label(agent),
+        format!("{name} stopped.")
+      );
+      assert_eq!(
+        SessionStatus::AuthRequired.label(agent),
+        format!(
+          "{name} needs you to sign in. Run `{command}` in a terminal, then restart the session."
+        )
+      );
+    }
+  }
+
+  #[test]
+  fn status_labels_without_an_agent_do_not_suggest_a_login_command() {
+    assert_eq!(SessionStatus::Starting.label(None), "Starting No agent…");
+    assert_eq!(SessionStatus::Exited.label(None), "No agent stopped.");
+    assert_eq!(
+      SessionStatus::NotInstalled.label(None),
+      "No agent is ready."
+    );
+    assert_eq!(
+      SessionStatus::AuthRequired.label(None),
+      "No agent is ready."
+    );
+  }
+
+  #[test]
   fn auth_required_sets_the_state_and_survives_process_exit() {
     let mut conversation = started();
 
@@ -1189,7 +1244,10 @@ mod tests {
     });
     assert_eq!(effect, EventEffect::None);
     assert_eq!(conversation.status(), SessionStatus::AuthRequired);
-    assert_eq!(conversation.status().label(), AUTH_REQUIRED_MESSAGE);
+    assert_eq!(
+      conversation.status().label(Some(AgentKind::OpenCode)),
+      "OpenCode needs you to sign in. Run `opencode auth login` in a terminal, then restart the session."
+    );
     assert!(conversation.status().can_restart());
 
     conversation.apply_event(AcpEvent::Exited);
@@ -1222,7 +1280,10 @@ mod tests {
 
     assert_eq!(effect, EventEffect::None);
     assert_eq!(conversation.status(), SessionStatus::Exited);
-    assert_eq!(conversation.status().label(), "OpenCode stopped.");
+    assert_eq!(
+      conversation.status().label(Some(AgentKind::OpenCode)),
+      "OpenCode stopped."
+    );
     assert!(conversation.status().can_restart());
   }
 
@@ -2088,7 +2149,7 @@ mod tests {
   fn not_installed_has_no_restart_action() {
     let conversation = Conversation::not_installed(PROJECT_ROOT);
     assert_eq!(conversation.status(), SessionStatus::NotInstalled);
-    assert_eq!(conversation.status().label(), "OpenCode isn't installed.");
+    assert_eq!(conversation.status().label(None), "No agent is ready.");
     assert!(!conversation.status().can_restart());
   }
 }

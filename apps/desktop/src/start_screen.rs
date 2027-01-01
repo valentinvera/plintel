@@ -6,16 +6,18 @@ use std::path::{Path, PathBuf};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use plintel_agents::{AdapterStatus, AgentKind, DetectEnv, Detection, detect_all};
+use plintel_app::agent_launch::{AgentLaunch, choose_agent, launchable_agents};
 use plintel_app::recent_projects::RecentProjects;
 use plintel_ui::components::button::{Button, ButtonVariant};
 use plintel_ui::components::scroll_area::ScrollArea;
+use plintel_ui::components::tabs::{Tab, Tabs};
 use plintel_ui::components::tooltip::Tooltip;
 use plintel_ui::theme::{ThemeMode, ThemeTokens};
 
 pub(super) enum StartScreenEvent {
   OpenProject {
     path: PathBuf,
-    opencode: Option<PathBuf>,
+    agent: Option<AgentLaunch>,
   },
 }
 
@@ -25,6 +27,8 @@ pub(super) struct StartScreen {
   theme: ThemeTokens,
   home: Option<PathBuf>,
   agents: Option<Vec<(AgentKind, Detection)>>,
+  launchable: Vec<AgentLaunch>,
+  picked_agent: Option<AgentKind>,
   recent: Option<io::Result<RecentProjects>>,
   current: Option<PathBuf>,
   pending_open: Option<PathBuf>,
@@ -40,6 +44,7 @@ impl StartScreen {
     cx.spawn(async move |view, cx| {
       let agents = scan.await;
       let _ = view.update(cx, |this, cx| {
+        this.launchable = launchable_agents(&agents);
         this.agents = Some(agents);
         if let Some(path) = this.pending_open.take() {
           this.open_project(path, cx);
@@ -75,6 +80,8 @@ impl StartScreen {
         .map(PathBuf::from)
         .filter(|path| path.is_absolute()),
       agents: None,
+      launchable: Vec::new(),
+      picked_agent: None,
       recent: None,
       current: None,
       pending_open: None,
@@ -149,26 +156,17 @@ impl StartScreen {
 
   fn open_project(&mut self, path: PathBuf, cx: &mut Context<Self>) {
     if self.agents.is_some() {
-      let opencode = self.opencode_path();
+      let agent = self.selected_agent().cloned();
       self.pending_open = None;
-      cx.emit(StartScreenEvent::OpenProject { path, opencode });
+      cx.emit(StartScreenEvent::OpenProject { path, agent });
     } else {
       self.pending_open = Some(path);
     }
     cx.notify();
   }
 
-  fn opencode_path(&self) -> Option<PathBuf> {
-    let agents = self.agents.as_ref()?;
-    agents.iter().find_map(|(kind, detection)| {
-      if *kind != AgentKind::OpenCode || !is_ready(detection) {
-        return None;
-      }
-      match detection {
-        Detection::Installed { path, .. } => Some(path.clone()),
-        Detection::Missing => None,
-      }
-    })
+  fn selected_agent(&self) -> Option<&AgentLaunch> {
+    choose_agent(&self.launchable, self.picked_agent)
   }
 
   fn card(&self) -> Div {
@@ -184,7 +182,7 @@ impl StartScreen {
       .text_color(self.theme.card_foreground)
   }
 
-  fn render_agents(&self) -> Div {
+  fn render_agents(&self, cx: &Context<Self>) -> Div {
     let summary = match &self.agents {
       None => self.status("detecting", "Detecting…"),
       Some(agents) => {
@@ -203,16 +201,50 @@ impl StartScreen {
         .child(heading("agents", "Agents"))
         .child(summary),
     );
-    let Some(agents) = &self.agents else {
-      return section;
-    };
-    section.child(
-      div().flex().flex_col().children(
-        agents
-          .iter()
-          .map(|(kind, result)| self.agent_row(*kind, result)),
-      ),
-    )
+    section
+      .when_some(self.agents.as_ref(), |section, agents| {
+        section.child(
+          div().flex().flex_col().children(
+            agents
+              .iter()
+              .map(|(kind, result)| self.agent_row(*kind, result)),
+          ),
+        )
+      })
+      .child(self.render_agent_picker(cx))
+  }
+
+  fn render_agent_picker(&self, cx: &Context<Self>) -> Div {
+    const LABEL: &str = "Agent for new projects";
+    let mut tabs = Tabs::new("agent-picker")
+      .aria_label(LABEL)
+      .when_some(self.selected_agent(), |tabs, agent| {
+        tabs.selected(agent.kind().binary_name())
+      });
+    for kind in AgentKind::ALL {
+      let value = kind.binary_name();
+      let ready = self.launchable.iter().any(|agent| agent.kind() == kind);
+      tabs = tabs
+        .item(Tab::new(format!("agent-tab-{value}"), value, kind.display_name()).disabled(!ready));
+    }
+    div()
+      .flex()
+      .flex_col()
+      .items_start()
+      .gap_2()
+      .child(heading("agent-picker-label", LABEL))
+      .child(
+        tabs.on_change(cx.listener(|this, value: &SharedString, _, cx| {
+          if let Some(agent) = this
+            .launchable
+            .iter()
+            .find(|agent| agent.kind().binary_name() == value.as_ref())
+          {
+            this.picked_agent = Some(agent.kind());
+            cx.notify();
+          }
+        })),
+      )
   }
 
   fn agent_row(&self, kind: AgentKind, detection: &Detection) -> AnyElement {
@@ -417,7 +449,7 @@ impl Render for StartScreen {
       .gap_6()
       .child(header)
       .child(self.render_projects(cx))
-      .child(self.render_agents());
+      .child(self.render_agents(cx));
 
     ScrollArea::new("start-screen", "Plintel")
       .size_full()

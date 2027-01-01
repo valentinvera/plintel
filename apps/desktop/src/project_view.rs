@@ -8,9 +8,9 @@ use futures::StreamExt;
 use gpui_kit::base::input::InputEvent;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
-use plintel_acp::{
-  AcpClient, AcpConfig, AcpEvent, PermissionAnswer, PermissionOptionId, SessionId,
-};
+use plintel_acp::{AcpClient, AcpEvent, PermissionAnswer, PermissionOptionId, SessionId};
+use plintel_agents::AgentKind;
+use plintel_app::agent_launch::{AgentLaunch, agent_name};
 use plintel_app::conversation::{
   Conversation, EventEffect, FileChange, PermissionCard, SessionStatus, ToolCallRow, ToolCallState,
   TranscriptItem, relative_time,
@@ -25,8 +25,6 @@ use plintel_ui::components::tooltip::Tooltip;
 use plintel_ui::diff::DiffContent;
 use plintel_ui::theme::{ThemeMode, ThemeTokens};
 
-const OPENCODE_CONFIG_CONTENT: &str = r#"{"permissions":[{"action":"edit","resource":"*","effect":"ask"},{"action":"shell","resource":"*","effect":"ask"}]}"#;
-
 pub(super) enum ProjectViewEvent {
   Back,
 }
@@ -36,7 +34,7 @@ impl EventEmitter<ProjectViewEvent> for ProjectView {}
 pub(super) struct ProjectView {
   theme: ThemeTokens,
   project: PathBuf,
-  opencode: Option<PathBuf>,
+  agent: Option<AgentLaunch>,
   conversation: Conversation,
   client: Option<AcpClient>,
   generation: u64,
@@ -52,12 +50,12 @@ impl ProjectView {
   pub(super) fn new(
     mode: ThemeMode,
     project: PathBuf,
-    opencode: Option<PathBuf>,
+    agent: Option<AgentLaunch>,
     window: &mut Window,
     cx: &mut Context<Self>,
   ) -> Self {
-    let has_opencode = opencode.is_some();
-    let conversation = if has_opencode {
+    let name = agent_name(agent.as_ref().map(AgentLaunch::kind));
+    let conversation = if agent.is_some() {
       Conversation::new(project.clone())
     } else {
       Conversation::not_installed(project.clone())
@@ -66,7 +64,7 @@ impl ProjectView {
       TextareaState::new(window, cx)
         .rows(3)
         .submit_on_enter(true)
-        .placeholder("Message OpenCode…")
+        .placeholder(format!("Message {name}…"))
     });
     let composer_focus = composer.read(cx).focus_handle(cx);
     let subscriptions = vec![
@@ -92,7 +90,7 @@ impl ProjectView {
     let mut view = Self {
       theme: ThemeTokens::for_mode(mode),
       project,
-      opencode,
+      agent,
       conversation,
       client: None,
       generation: 1,
@@ -103,44 +101,39 @@ impl ProjectView {
       expanded_tool_diffs: HashSet::new(),
       _subscriptions: subscriptions,
     };
-    if has_opencode {
-      view.start_session(cx);
-    }
+    view.start_session(cx);
     cx.focus_view(&view.composer, window);
     view
   }
 
+  fn agent_kind(&self) -> Option<AgentKind> {
+    self.agent.as_ref().map(AgentLaunch::kind)
+  }
+
   fn start_session(&mut self, cx: &mut Context<Self>) {
-    let Some(program) = self.opencode.clone() else {
+    let Some(agent) = &self.agent else {
       return;
     };
-    let config = AcpConfig {
-      program,
-      args: vec!["acp".into()],
-      env: vec![(
-        "OPENCODE_CONFIG_CONTENT".into(),
-        OPENCODE_CONFIG_CONTENT.into(),
-      )],
-      cwd: self.project.clone(),
-    };
+    let name = agent.kind().display_name();
+    let config = agent.config(self.project.clone());
     let generation = self.generation;
 
     cx.spawn(async move |view, cx| {
-      tracing::info!("starting OpenCode ACP session");
+      tracing::info!("starting {name} ACP session");
       let started = cx
         .background_spawn(async move { AcpClient::start(config) })
         .await;
       let (client, mut stream) = match started {
         Ok(started) => started,
         Err(error) => {
-          tracing::warn!(%error, "OpenCode failed to start");
+          tracing::warn!(%error, "{name} failed to start");
           let _ = view.update(cx, |this, cx| {
             if this.generation != generation {
               return;
             }
             this
               .conversation
-              .apply_event(AcpEvent::Error(format!("Couldn't start OpenCode: {error}")));
+              .apply_event(AcpEvent::Error(format!("Couldn't start {name}: {error}")));
             this.conversation.apply_event(AcpEvent::Exited);
             cx.notify();
           });
@@ -162,7 +155,7 @@ impl ProjectView {
         return;
       }
 
-      tracing::info!("OpenCode ACP session started");
+      tracing::info!("{name} ACP session started");
       while let Some(event) = stream.next().await {
         let alive = view
           .update(cx, |this, cx| {
@@ -196,7 +189,7 @@ impl ProjectView {
         this.conversation.apply_event(AcpEvent::Exited);
         cx.notify();
       });
-      tracing::info!("OpenCode ACP session stream closed");
+      tracing::info!("{name} ACP session stream closed");
     })
     .detach();
   }
@@ -288,14 +281,14 @@ impl ProjectView {
   }
 
   fn restart(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-    if self.opencode.is_none() {
+    if self.agent.is_none() {
       return;
     }
     self.generation = self.generation.wrapping_add(1);
     self.client = None;
     self.conversation.restart();
     self.scroll.scroll_to_bottom();
-    tracing::info!("restarting OpenCode ACP session");
+    tracing::info!("restarting ACP session");
     self.start_session(cx);
     cx.focus_view(&self.composer, window);
     cx.notify();
@@ -372,7 +365,7 @@ impl ProjectView {
       .to_string_lossy()
       .into_owned();
     let status = self.conversation.status();
-    let status_text = status.label();
+    let status_text = SharedString::from(status.label(self.agent_kind()));
 
     div()
       .id("project-header")
@@ -428,7 +421,7 @@ impl ProjectView {
                 div()
                   .id("session-status")
                   .role(Role::Status)
-                  .aria_label(status_text)
+                  .aria_label(status_text.clone())
                   .flex()
                   .items_center()
                   .gap_2()
@@ -892,7 +885,7 @@ impl ProjectView {
         div()
           .text_sm()
           .text_color(self.theme.muted_foreground)
-          .child(status.label()),
+          .child(status.label(self.agent_kind())),
       )
     } else {
       content
@@ -901,7 +894,10 @@ impl ProjectView {
             .text_base()
             .font_weight(FontWeight::MEDIUM)
             .text_color(self.theme.foreground)
-            .child(format!("Ask OpenCode about {name}")),
+            .child(format!(
+              "Ask {} about {name}",
+              agent_name(self.agent_kind())
+            )),
         )
         .child(
           div()
@@ -1026,7 +1022,7 @@ impl ProjectView {
                 div().flex_1().min_w_0().child(
                   Textarea::new(&self.composer)
                     .bordered(false)
-                    .aria_label("Message OpenCode"),
+                    .aria_label(format!("Message {}", agent_name(self.agent_kind()))),
                 ),
               )
               .child(action_button),

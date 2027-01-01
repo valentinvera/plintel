@@ -3,7 +3,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 mod runner;
-pub use runner::{CommandRunner, InstallError, install_adapter, probe_version};
+pub use runner::{
+  CommandRunner, InstallError, LoginError, LoginProcess, LoginStatus, install_adapter,
+  login_status, probe_version, start_login,
+};
 
 use runner::SystemCommandRunner;
 

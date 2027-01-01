@@ -1,13 +1,16 @@
 //! The desktop entry point for choosing a project and checking local agents.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
+use futures::{FutureExt, channel::oneshot};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use plintel_agents::{
-  AdapterStatus, AgentKind, DetectEnv, Detection, detect_all, find_bun, install_adapter,
+  AdapterStatus, AgentKind, DetectEnv, Detection, LoginStatus, detect_all, find_bun,
+  install_adapter, login_status, start_login,
 };
 use plintel_app::agent_launch::{AgentLaunch, choose_agent, launchable_agents};
 use plintel_app::recent_projects::RecentProjects;
@@ -67,6 +70,75 @@ impl AdapterInstalls {
   }
 }
 
+#[derive(Default)]
+struct AgentLogins {
+  statuses: HashMap<AgentKind, LoginStatus>,
+  checks: HashMap<AgentKind, Task<()>>,
+  failed: HashSet<AgentKind>,
+  active: Option<BrowserLogin>,
+  recheck_on_return: HashMap<AgentKind, Subscription>,
+}
+
+impl AgentLogins {
+  fn can_start(&self, kind: AgentKind) -> bool {
+    kind != AgentKind::OpenCode
+      && self.active.is_none()
+      && self.statuses.get(&kind) == Some(&LoginStatus::SignedOut)
+  }
+
+  fn finish(&mut self, signed_in: bool) {
+    let Some(login) = self.active.take() else {
+      return;
+    };
+    // An adapter rescan may have started a probe during the browser login.
+    self.checks.remove(&login.kind);
+    let status = if login.cancel.is_none() {
+      LoginStatus::SignedOut
+    } else if signed_in {
+      LoginStatus::SignedIn
+    } else {
+      self.failed.insert(login.kind);
+      LoginStatus::SignedOut
+    };
+    self.statuses.insert(login.kind, status);
+  }
+}
+
+struct BrowserLogin {
+  kind: AgentKind,
+  cancel: Option<oneshot::Sender<()>>,
+  task: Task<()>,
+}
+
+impl BrowserLogin {
+  fn cancel(&mut self) {
+    if let Some(cancel) = self.cancel.take() {
+      let _ = cancel.send(());
+    }
+  }
+}
+
+async fn browser_login(kind: AgentKind, cli: PathBuf, executor: BackgroundExecutor) -> bool {
+  const POLL_INTERVAL: Duration = Duration::from_secs(2);
+  let Ok(mut process) = start_login(kind, &cli) else {
+    return false;
+  };
+  let mut next_poll = executor.timer(POLL_INTERVAL);
+  loop {
+    next_poll.await;
+    next_poll = executor.timer(POLL_INTERVAL);
+    let exited = !matches!(process.try_wait(), Ok(None));
+    // A separate worker keeps cancellation responsive during a slow status probe.
+    let path = cli.clone();
+    let status = executor
+      .spawn(async move { login_status(kind, &path) })
+      .await;
+    if status == LoginStatus::SignedIn || exited {
+      return status == LoginStatus::SignedIn;
+    }
+  }
+}
+
 pub(super) struct StartScreen {
   theme: ThemeTokens,
   home: Option<PathBuf>,
@@ -74,6 +146,7 @@ pub(super) struct StartScreen {
   launchable: Vec<AgentLaunch>,
   picked_agent: Option<AgentKind>,
   installs: AdapterInstalls,
+  logins: AgentLogins,
   recent: Option<io::Result<RecentProjects>>,
   current: Option<PathBuf>,
   pending_open: Option<PathBuf>,
@@ -99,7 +172,12 @@ impl StartScreen {
 
     cx.on_app_quit(|this, _| {
       let pending = this.pending_save.take();
+      let login = this.logins.active.take();
       async move {
+        if let Some(mut login) = login {
+          login.cancel();
+          login.task.await;
+        }
         if let Some(save) = pending {
           save.await;
         }
@@ -116,6 +194,7 @@ impl StartScreen {
       launchable: Vec::new(),
       picked_agent: None,
       installs: AdapterInstalls::default(),
+      logins: AgentLogins::default(),
       recent: None,
       current: None,
       pending_open: None,
@@ -132,6 +211,14 @@ impl StartScreen {
       let (agents, bun) = scan.await;
       let _ = view.update(cx, |this, cx| {
         this.installs.scanned(bun, &agents);
+        this.logins.checks.clear();
+        this.logins.statuses.clear();
+        this.logins.recheck_on_return.clear();
+        for (kind, detection) in &agents {
+          if let Detection::Installed { path, .. } = detection {
+            this.check_login(*kind, path.clone(), cx);
+          }
+        }
         this.launchable = launchable_agents(&agents);
         this.picked_agent = this
           .picked_agent
@@ -144,6 +231,53 @@ impl StartScreen {
       });
     })
     .detach();
+  }
+
+  fn check_login(&mut self, kind: AgentKind, path: PathBuf, cx: &mut Context<Self>) {
+    let probe = cx.background_spawn(async move { login_status(kind, &path) });
+    let check = cx.spawn(async move |view, cx| {
+      let status = probe.await;
+      let _ = view.update(cx, |this, cx| {
+        if status == LoginStatus::SignedIn {
+          this.logins.failed.remove(&kind);
+        }
+        this.logins.statuses.insert(kind, status);
+        cx.notify();
+      });
+    });
+    // Replacing the task prevents an older scan from overwriting a newer result.
+    self.logins.checks.insert(kind, check);
+  }
+
+  fn sign_in(&mut self, kind: AgentKind, cli: PathBuf, cx: &mut Context<Self>) {
+    if !self.logins.can_start(kind) {
+      return;
+    }
+    self.logins.failed.remove(&kind);
+    self.logins.recheck_on_return.remove(&kind);
+    let (cancel, cancelled) = oneshot::channel();
+    let executor = cx.background_executor().clone();
+    let worker = cx.background_spawn(async move {
+      // Dropping the losing future cancels and reaps the process on this worker.
+      futures::select_biased! {
+        _ = cancelled.fuse() => false,
+        _ = executor.timer(Duration::from_secs(300)).fuse() => false,
+        success = browser_login(kind, cli, executor).fuse() => success,
+      }
+    });
+    let task = cx.spawn(async move |view, cx| {
+      let success = worker.await;
+      let _ = view.update(cx, |this, cx| {
+        this.logins.finish(success);
+        cx.notify();
+      });
+    });
+    self.logins.active = Some(BrowserLogin {
+      kind,
+      cancel: Some(cancel),
+      task,
+    });
+    cx.notify();
   }
 
   fn install(&mut self, kind: AgentKind, cx: &mut Context<Self>) {
@@ -366,13 +500,22 @@ impl StartScreen {
     };
 
     let version = version.as_deref().unwrap_or("Version unavailable");
-    let mut row = row
+    let row = row
+      .flex_wrap()
       .child(self.detail(version.to_owned()).flex_1())
+      .when_some(self.login_controls(kind, path, cx), |row, controls| {
+        row.child(controls)
+      });
+    let mut readiness = div()
+      .flex()
+      .items_center()
+      .gap_2()
+      .flex_shrink_0()
       .child(label);
     let adapter = kind.adapter().filter(|_| needs_adapter(detection));
     let failed = self.installs.failed.contains(&kind);
     if adapter.is_some() {
-      row = row.child(
+      readiness = readiness.child(
         Button::new(format!("install-{id}"))
           .variant(ButtonVariant::Outline)
           .size(ButtonSize::Xs)
@@ -384,7 +527,19 @@ impl StartScreen {
     }
     group = group
       .aria_description(format!("{version}, {}", path.display()))
-      .child(Tooltip::new(format!("{id}-path"), path.display().to_string()).child(row));
+      .child(
+        Tooltip::new(format!("{id}-path"), path.display().to_string()).child(row.child(readiness)),
+      );
+    if self.logins.failed.contains(&kind)
+      && self.logins.statuses.get(&kind) == Some(&LoginStatus::SignedOut)
+    {
+      group = group
+        .child(self.error(
+          format!("login-error-{id}"),
+          format!("Couldn't sign in to {name}."),
+        ))
+        .child(self.login_hint(kind, path, cx));
+    }
     if let Some(adapter) = adapter {
       if self.installs.bun.is_none() {
         group = group.child(self.install_hint(format!(
@@ -399,6 +554,108 @@ impl StartScreen {
       }
     }
     group
+  }
+
+  fn login_controls(&self, kind: AgentKind, path: &Path, cx: &Context<Self>) -> Option<AnyElement> {
+    let id = kind.binary_name();
+    let name = kind.display_name();
+    let status = |text| {
+      self
+        .status(format!("login-status-{id}"), text)
+        .flex_shrink_0()
+        .into_any_element()
+    };
+    if self
+      .logins
+      .active
+      .as_ref()
+      .is_some_and(|login| login.kind == kind)
+    {
+      return Some(
+        div()
+          .flex()
+          .items_center()
+          .gap_2()
+          .flex_shrink_0()
+          .child(status("Waiting for browser…"))
+          .child(
+            Button::new(format!("cancel-login-{id}"))
+              .variant(ButtonVariant::Outline)
+              .size(ButtonSize::Xs)
+              .label("Cancel")
+              .aria_label(format!("Cancel sign in to {name}"))
+              .on_click(cx.listener(move |this, _, _, _| {
+                if let Some(login) = &mut this.logins.active
+                  && login.kind == kind
+                {
+                  login.cancel();
+                }
+              })),
+          )
+          .into_any_element(),
+      );
+    }
+    match self.logins.statuses.get(&kind) {
+      None => Some(status("Checking…")),
+      Some(LoginStatus::Unknown) => None,
+      Some(LoginStatus::SignedIn) => Some(status("Signed in")),
+      Some(LoginStatus::SignedOut) if kind == AgentKind::OpenCode => {
+        Some(self.login_hint(kind, path, cx).into_any_element())
+      }
+      Some(LoginStatus::SignedOut) => {
+        let cli = path.to_owned();
+        Some(
+          Button::new(format!("login-{id}"))
+            .variant(ButtonVariant::Outline)
+            .size(ButtonSize::Xs)
+            .label(if self.logins.failed.contains(&kind) {
+              "Retry"
+            } else {
+              "Sign in"
+            })
+            .aria_label(format!("Sign in to {name}"))
+            .disabled(!self.logins.can_start(kind))
+            .on_click(cx.listener(move |this, _, _, cx| this.sign_in(kind, cli.clone(), cx)))
+            .into_any_element(),
+        )
+      }
+    }
+  }
+
+  fn login_hint(&self, kind: AgentKind, path: &Path, cx: &Context<Self>) -> Div {
+    let command = match kind {
+      AgentKind::Codex => "codex login",
+      AgentKind::ClaudeCode => "claude auth login",
+      AgentKind::OpenCode => "opencode auth login",
+    };
+    let cli = path.to_owned();
+    div()
+      .flex()
+      .items_center()
+      .gap_2()
+      .flex_shrink_0()
+      .child(self.install_hint(command))
+      .child(
+        Button::new(format!("copy-login-{}", kind.binary_name()))
+          .variant(ButtonVariant::Outline)
+          .size(ButtonSize::Xs)
+          .label("Copy")
+          .aria_label(format!("Copy {} login command", kind.display_name()))
+          .on_click(cx.listener(move |this, _, window, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string(command.to_owned()));
+            // A terminal login has no process to watch. Recheck on return to Plintel.
+            let cli = cli.clone();
+            let subscription = cx.observe_window_activation(window, move |this, window, cx| {
+              if window.is_window_active() {
+                this.logins.recheck_on_return.remove(&kind);
+                this.logins.statuses.remove(&kind);
+                this.check_login(kind, cli.clone(), cx);
+                cx.notify();
+              }
+            });
+            this.logins.recheck_on_return.insert(kind, subscription);
+          })),
+      )
   }
 
   fn install_hint(&self, text: impl Into<SharedString>) -> Div {
@@ -499,7 +756,7 @@ impl StartScreen {
       .child(text.into())
   }
 
-  fn status(&self, id: &'static str, text: impl Into<SharedString>) -> Stateful<Div> {
+  fn status(&self, id: impl Into<ElementId>, text: impl Into<SharedString>) -> Stateful<Div> {
     let text = text.into();
     self
       .detail(text.clone())
@@ -602,11 +859,55 @@ impl Render for StartScreen {
 mod tests {
   use std::path::Path;
 
-  use plintel_agents::{AdapterStatus, Detection};
+  use futures::channel::oneshot;
+  use gpui_kit::Task;
+  use plintel_agents::AgentKind::{ClaudeCode, Codex, OpenCode};
+  use plintel_agents::{AdapterStatus, Detection, LoginStatus};
 
-  use plintel_agents::AgentKind::{ClaudeCode, Codex};
+  use super::{AdapterInstalls, AgentLogins, BrowserLogin, display_path, is_ready};
 
-  use super::{AdapterInstalls, display_path, is_ready};
+  fn pending_login() -> AgentLogins {
+    let (cancel, _) = oneshot::channel();
+    AgentLogins {
+      statuses: [
+        (Codex, LoginStatus::SignedOut),
+        (ClaudeCode, LoginStatus::SignedOut),
+      ]
+      .into(),
+      active: Some(BrowserLogin {
+        kind: Codex,
+        cancel: Some(cancel),
+        task: Task::ready(()),
+      }),
+      ..AgentLogins::default()
+    }
+  }
+
+  #[test]
+  fn only_one_signed_out_browser_agent_can_start_at_a_time() {
+    let mut logins = pending_login();
+    assert!(!logins.can_start(ClaudeCode));
+    logins.finish(true);
+    assert_eq!(logins.statuses[&Codex], LoginStatus::SignedIn);
+    assert!(!logins.can_start(Codex));
+    assert!(logins.can_start(ClaudeCode));
+    logins.statuses.insert(OpenCode, LoginStatus::SignedOut);
+    assert!(!logins.can_start(OpenCode));
+  }
+
+  #[test]
+  fn failed_login_allows_retry_and_cancellation_ignores_late_results() {
+    let mut failed = pending_login();
+    failed.finish(false);
+    assert!(failed.failed.contains(&Codex));
+    assert!(failed.can_start(Codex));
+
+    let mut cancelled = pending_login();
+    cancelled.active.as_mut().unwrap().cancel();
+    cancelled.finish(true);
+    assert!(cancelled.failed.is_empty());
+    assert!(cancelled.can_start(Codex));
+  }
 
   #[test]
   fn installs_require_bun_and_block_other_installs_until_finished() {

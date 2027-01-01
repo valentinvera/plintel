@@ -1,0 +1,22 @@
+# Git hooks for Plintel. Installed by `bun install` (prepare) or `just hooks`.
+# Keep them fast: full Clippy, tests, and builds run in `just check` and `just test`.
+pre-commit:
+  parallel: true
+  jobs:
+    - name: ultracite
+      glob: "*.{js,mjs,cjs,ts,mts,cts,jsx,tsx,astro,json,jsonc,css}"
+      exclude:
+        - "assets/**"
+        - ".agents/**"
+      run: bunx ultracite fix {staged_files}
+      stage_fixed: true
+
+    - name: rustfmt
+      glob: "*.rs"
+      run: rustfmt --edition 2024 {staged_files}
+      stage_fixed: true
+
+commit-msg:
+  jobs:
+    - name: commitlint
+      run: bunx commitlint --edit {1}

@@ -12,8 +12,8 @@ use std::{
 
 use futures::{StreamExt, executor::block_on};
 use plintel_acp::{
-  AcpClient, AcpConfig, AcpError, AcpEvent, EventStream, FileDiff, PermissionAnswer, StopReason,
-  ToolCallStatus, ToolKind,
+  AcpClient, AcpConfig, AcpError, AcpEvent, EventStream, FileDiff, PermissionAnswer,
+  SessionSummary, StopReason, ToolCallStatus, ToolKind,
 };
 
 const MARKER: &str = "PLINTEL_FAKE_ACP_AGENT";
@@ -80,6 +80,22 @@ fn start(prompt: &str) -> (AcpClient, EventStream) {
 }
 
 fn start_with(config: AcpConfig, prompt: &str) -> (AcpClient, EventStream) {
+  let (client, mut events) = ready(config);
+  client.prompt(prompt).unwrap();
+  assert_started(&mut events, "session");
+  (client, events)
+}
+
+fn assert_started(events: &mut EventStream, id: &'static str) {
+  assert_eq!(
+    next(events),
+    AcpEvent::SessionStarted {
+      session_id: id.into()
+    }
+  );
+}
+
+fn ready(config: AcpConfig) -> (AcpClient, EventStream) {
   let (client, mut events) = AcpClient::start(config).unwrap();
   let init = next(&mut events);
   let AcpEvent::Initialized {
@@ -93,13 +109,6 @@ fn start_with(config: AcpConfig, prompt: &str) -> (AcpClient, EventStream) {
   assert_eq!(agent_name.as_deref(), Some("Fake"));
   assert_eq!(agent_version.as_deref(), Some("1.0"));
   assert_eq!(auth_methods[0].name(), "Log in");
-  assert_eq!(
-    next(&mut events),
-    AcpEvent::SessionStarted {
-      session_id: "session".into()
-    }
-  );
-  client.prompt(prompt).unwrap();
   (client, events)
 }
 
@@ -131,8 +140,142 @@ fn permission(events: &mut EventStream) -> u64 {
   request_id
 }
 
+fn session_history(lock: &File) {
+  let mut config = config();
+  config.args.push("--history".into());
+  let (client, mut events) = ready(config);
+  let page = AcpEvent::SessionsListed(vec![
+    SessionSummary {
+      id: "saved".into(),
+      title: Some("Review".into()),
+      updated_at: Some("2026-12-31T01:02:03.000Z".into()),
+    },
+    SessionSummary {
+      id: "older".into(),
+      title: None,
+      updated_at: None,
+    },
+  ]);
+  assert_eq!(next(&mut events), page);
+  client.list_sessions().unwrap();
+  assert_eq!(next(&mut events), page);
+
+  client.load_session("saved".into()).unwrap();
+  assert_eq!(
+    next(&mut events),
+    AcpEvent::UserMessageChunk("first ".into())
+  );
+  assert_eq!(
+    next(&mut events),
+    AcpEvent::UserMessageChunk("question".into())
+  );
+  assert_eq!(
+    next(&mut events),
+    AcpEvent::AgentMessageChunk("answer".into())
+  );
+  assert_eq!(
+    next(&mut events),
+    AcpEvent::SessionLoaded {
+      session_id: "saved".into()
+    }
+  );
+  client.prompt("continue").unwrap();
+  assert_eq!(
+    next(&mut events),
+    AcpEvent::TurnEnded {
+      stop_reason: StopReason::EndTurn
+    }
+  );
+
+  client.new_session().unwrap();
+  assert_eq!(next(&mut events), AcpEvent::SessionCleared);
+  // The next wire request must be this refresh, even after New session.
+  client.list_sessions().unwrap();
+  assert_eq!(next(&mut events), page);
+  client.prompt("first").unwrap();
+  assert_started(&mut events, "fresh");
+  assert_eq!(
+    next(&mut events),
+    AcpEvent::TurnEnded {
+      stop_reason: StopReason::EndTurn
+    }
+  );
+  client.load_session("missing".into()).unwrap();
+  assert!(matches!(next(&mut events), AcpEvent::Error(_)));
+  client.prompt("continue").unwrap();
+  assert_eq!(
+    next(&mut events),
+    AcpEvent::TurnEnded {
+      stop_reason: StopReason::EndTurn
+    }
+  );
+  client.shutdown();
+  assert_exited(&mut events, lock);
+}
+
+fn unsupported_history(lock: &File) {
+  let (client, mut events) = ready(config());
+  client.list_sessions().unwrap();
+  client.load_session("saved".into()).unwrap();
+  assert!(matches!(next(&mut events), AcpEvent::Error(message) if message.contains("support")));
+  client.prompt("continue").unwrap();
+  assert_started(&mut events, "session");
+  assert_eq!(
+    next(&mut events),
+    AcpEvent::TurnEnded {
+      stop_reason: StopReason::EndTurn
+    }
+  );
+  client.shutdown();
+  assert_exited(&mut events, lock);
+}
+
+fn retry_session_creation(lock: &File) {
+  let mut config = config();
+  config.args.push("--fail-first-new".into());
+  let (client, mut events) = ready(config);
+  client.prompt("first").unwrap();
+  assert!(matches!(next(&mut events), AcpEvent::Error(_)));
+  client.prompt("continue").unwrap();
+  assert_started(&mut events, "session");
+  assert_eq!(
+    next(&mut events),
+    AcpEvent::TurnEnded {
+      stop_reason: StopReason::EndTurn
+    }
+  );
+  client.shutdown();
+  assert_exited(&mut events, lock);
+}
+
+fn cancel_session_creation(lock: &File) {
+  let mut config = config();
+  config.args.push("--hold-new".into());
+  let (client, mut events) = ready(config);
+  client.prompt("first").unwrap();
+  client.new_session().unwrap();
+  assert!(matches!(next(&mut events), AcpEvent::Error(message) if message.contains("busy")));
+  client.prompt("second").unwrap();
+  assert!(matches!(next(&mut events), AcpEvent::Error(message) if message.contains("in progress")));
+  client.cancel().unwrap();
+  assert_eq!(
+    next(&mut events),
+    AcpEvent::TurnEnded {
+      stop_reason: StopReason::Cancelled
+    }
+  );
+  client.new_session().unwrap();
+  assert_eq!(next(&mut events), AcpEvent::SessionCleared);
+  client.shutdown();
+  assert_exited(&mut events, lock);
+}
+
 fn full_turn(lock: &File) {
   let (client, mut events) = start("full");
+  assert_eq!(
+    next(&mut events),
+    AcpEvent::UserMessageChunk("user text".into())
+  );
   assert_eq!(
     next(&mut events),
     AcpEvent::AgentThoughtChunk("thinking".into())
@@ -303,6 +446,14 @@ fn run_tests(lock: &File) {
   ));
   println!("invalid configurations ... ok");
 
+  session_history(lock);
+  println!("list, replay, continue and start fresh ... ok");
+  unsupported_history(lock);
+  println!("unsupported session history ... ok");
+  retry_session_creation(lock);
+  println!("retry after failed session creation ... ok");
+  cancel_session_creation(lock);
+  println!("busy and stop during session creation ... ok");
   full_turn(lock);
   println!("full turn ... ok");
   deferred_permission(lock);

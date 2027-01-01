@@ -9,7 +9,8 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use plintel_acp::{AcpClient, AcpConfig, AcpEvent, PermissionAnswer, PermissionOptionId};
 use plintel_app::conversation::{
-  Conversation, EventEffect, PermissionCard, SessionStatus, ToolCallState, TranscriptItem,
+  Conversation, EventEffect, FileChange, PermissionCard, SessionStatus, ToolCallRow, ToolCallState,
+  TranscriptItem,
 };
 use plintel_ui::components::button::{Button, ButtonSize, ButtonVariant};
 use plintel_ui::components::diff_view::DiffView;
@@ -18,6 +19,7 @@ use plintel_ui::components::scroll_area::ScrollArea;
 use plintel_ui::components::selection::{SelectableText, SelectionArea};
 use plintel_ui::components::textarea::{Textarea, TextareaState};
 use plintel_ui::components::tooltip::Tooltip;
+use plintel_ui::diff::DiffContent;
 use plintel_ui::theme::{ThemeMode, ThemeTokens};
 
 const OPENCODE_CONFIG_CONTENT: &str = r#"{"permissions":[{"action":"edit","resource":"*","effect":"ask"},{"action":"shell","resource":"*","effect":"ask"}]}"#;
@@ -39,6 +41,7 @@ pub(super) struct ProjectView {
   composer_focused: bool,
   scroll: ScrollHandle,
   expanded_thoughts: HashSet<usize>,
+  expanded_tool_diffs: HashSet<usize>,
   _subscriptions: Vec<Subscription>,
 }
 
@@ -94,6 +97,7 @@ impl ProjectView {
       composer_focused: false,
       scroll: ScrollHandle::new(),
       expanded_thoughts: HashSet::new(),
+      expanded_tool_diffs: HashSet::new(),
       _subscriptions: subscriptions,
     };
     if has_opencode {
@@ -537,6 +541,136 @@ impl ProjectView {
       .into_any_element()
   }
 
+  fn render_tool_call(
+    &self,
+    index: usize,
+    row: &ToolCallRow,
+    cx: &mut Context<Self>,
+  ) -> AnyElement {
+    let status_color = match row.state {
+      ToolCallState::Done => self.theme.success,
+      ToolCallState::Failed => self.theme.destructive,
+      ToolCallState::Running | ToolCallState::Cancelled => self.theme.muted_foreground,
+    };
+    let label = div()
+      .flex_1()
+      .min_w_0()
+      .truncate()
+      .child(SelectableText::new(
+        ("transcript-item", index),
+        row.label(&self.project),
+      ));
+    let status = div()
+      .flex_shrink_0()
+      .text_color(status_color)
+      .child(row.state.label());
+
+    if row.diffs.is_empty() {
+      return div()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .items_center()
+        .gap_3()
+        .child(label)
+        .child(status)
+        .into_any_element();
+    }
+
+    let expanded = self.expanded_tool_diffs.contains(&index);
+    let (added, removed) = diff_totals(&row.diffs);
+    let summary = div()
+      .flex()
+      .flex_shrink_0()
+      .items_center()
+      .gap_1()
+      .when(added > 0, |summary| {
+        summary.child(
+          div()
+            .text_color(self.theme.success)
+            .child(format!("+{added}")),
+        )
+      })
+      .when(removed > 0, |summary| {
+        summary.child(
+          div()
+            .text_color(self.theme.destructive)
+            .child(format!("−{removed}")),
+        )
+      });
+    let aria_label = if expanded {
+      "Hide changes"
+    } else {
+      "Show changes"
+    };
+    let has_changes = added > 0 || removed > 0;
+    let chevron = if expanded { "⌄" } else { "›" };
+    let toggle = Button::new(("tool-diff-toggle", index))
+      .variant(ButtonVariant::Ghost)
+      .size(ButtonSize::Xs)
+      .aria_label(aria_label)
+      .h_auto()
+      .px_1()
+      .py_0p5()
+      .justify_start()
+      .font_weight(FontWeight::NORMAL)
+      .text_color(self.theme.muted_foreground)
+      .on_click(cx.listener(move |this, _, _, cx| {
+        if !this.expanded_tool_diffs.remove(&index) {
+          this.expanded_tool_diffs.insert(index);
+        }
+        cx.notify();
+      }))
+      .child(
+        div()
+          .flex()
+          .items_center()
+          .text_sm()
+          .child(div().flex_shrink_0().child(chevron)),
+      );
+
+    div()
+      .w_full()
+      .min_w_0()
+      .flex()
+      .flex_col()
+      .child(
+        div()
+          .w_full()
+          .min_w_0()
+          .flex()
+          .items_center()
+          .gap_3()
+          .child(label)
+          .when(has_changes, |row| row.child(summary))
+          .child(toggle)
+          .child(status),
+      )
+      .when(expanded, |section| {
+        section.child(
+          div()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .border_l_1()
+            .border_color(self.theme.border)
+            .pl_3()
+            .pt_1()
+            .children(row.diffs.iter().enumerate().map(|(file_index, diff)| {
+              DiffView::new(
+                format!("tool-diff-{index}-{file_index}"),
+                diff.path.clone(),
+                diff.content.clone(),
+              )
+              .new_file(diff.is_new)
+            })),
+        )
+      })
+      .into_any_element()
+  }
+
   fn render_item(&self, index: usize, item: &TranscriptItem, cx: &mut Context<Self>) -> AnyElement {
     match item {
       TranscriptItem::User(text) => div()
@@ -584,36 +718,7 @@ impl ProjectView {
         ))
         .into_any_element(),
       TranscriptItem::Permission(card) => self.render_permission_card(index, card, cx),
-      TranscriptItem::ToolCall(row) => {
-        let status_color = match row.state {
-          ToolCallState::Done => self.theme.success,
-          ToolCallState::Failed => self.theme.destructive,
-          ToolCallState::Running | ToolCallState::Cancelled => self.theme.muted_foreground,
-        };
-        div()
-          .w_full()
-          .min_w_0()
-          .flex()
-          .items_center()
-          .gap_3()
-          .child(
-            div()
-              .flex_1()
-              .min_w_0()
-              .truncate()
-              .child(SelectableText::new(
-                ("transcript-item", index),
-                row.label(&self.project),
-              )),
-          )
-          .child(
-            div()
-              .flex_shrink_0()
-              .text_color(status_color)
-              .child(row.state.label()),
-          )
-          .into_any_element()
-      }
+      TranscriptItem::ToolCall(row) => self.render_tool_call(index, row, cx),
       TranscriptItem::Divider(text) => div()
         .flex()
         .items_center()
@@ -806,4 +911,17 @@ impl Render for ProjectView {
       .child(self.render_transcript(cx))
       .child(self.render_composer(cx))
   }
+}
+
+fn diff_totals(diffs: &[FileChange]) -> (usize, usize) {
+  diffs.iter().fold((0, 0), |(added, removed), diff| {
+    match diff.content.as_ref() {
+      DiffContent::Hunks {
+        added: file_added,
+        removed: file_removed,
+        ..
+      } => (added + file_added, removed + file_removed),
+      DiffContent::TooLarge => (added, removed),
+    }
+  })
 }

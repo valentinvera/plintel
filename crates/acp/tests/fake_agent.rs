@@ -12,7 +12,7 @@ use std::{
 
 use futures::{StreamExt, executor::block_on};
 use plintel_acp::{
-  AcpClient, AcpConfig, AcpError, AcpEvent, EventStream, PermissionAnswer, StopReason,
+  AcpClient, AcpConfig, AcpError, AcpEvent, EventStream, FileDiff, PermissionAnswer, StopReason,
   ToolCallStatus, ToolKind,
 };
 
@@ -153,6 +153,11 @@ fn full_turn(lock: &File) {
         PathBuf::from("/workspace/Cargo.toml")
       ],
       command: Some("ls -la".into()),
+      diffs: vec![FileDiff {
+        path: "/workspace/new.txt".into(),
+        old_text: None,
+        new_text: "created\n".into(),
+      }],
     }
   );
   assert_eq!(
@@ -164,6 +169,7 @@ fn full_turn(lock: &File) {
       status: None,
       locations: None,
       command: None,
+      diffs: None,
     }
   );
   assert_eq!(
@@ -175,6 +181,11 @@ fn full_turn(lock: &File) {
       status: Some(ToolCallStatus::Completed),
       locations: Some(vec![PathBuf::from("/workspace/src/main.rs")]),
       command: Some("cat Cargo.toml".into()),
+      diffs: Some(vec![FileDiff {
+        path: "/workspace/src/main.rs".into(),
+        old_text: Some("old\n".into()),
+        new_text: "new\n".into(),
+      }]),
     }
   );
   assert_eq!(

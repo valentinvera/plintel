@@ -32,6 +32,15 @@ pub enum PermissionAnswer {
   Cancelled,
 }
 
+/// Full file contents proposed by a permission request.
+#[derive(Debug, PartialEq, Eq)]
+pub struct FileDiff {
+  pub path: PathBuf,
+  /// Absent for a new file, even when the new file is empty.
+  pub old_text: Option<String>,
+  pub new_text: String,
+}
+
 /// The ordered events for the lifetime of a single client.
 pub type EventStream = mpsc::UnboundedReceiver<AcpEvent>;
 
@@ -69,6 +78,7 @@ pub enum AcpEvent {
     tool_call_id: ToolCallId,
     title: String,
     options: Vec<PermissionOption>,
+    diffs: Vec<FileDiff>,
   },
   TurnEnded {
     stop_reason: StopReason,

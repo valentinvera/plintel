@@ -5,12 +5,12 @@ use agent_client_protocol::v1::{
   Responder,
   schema::{
     RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
-    SelectedPermissionOutcome,
+    SelectedPermissionOutcome, ToolCallContent,
   },
 };
 use futures::channel::mpsc::UnboundedSender;
 
-use crate::{AcpEvent, PermissionAnswer, PermissionOptionId, SessionId};
+use crate::{AcpEvent, FileDiff, PermissionAnswer, PermissionOptionId, SessionId};
 
 type Reply = Responder<RequestPermissionResponse>;
 
@@ -52,18 +52,7 @@ impl Permissions {
       .pending
       .insert(request_id, Pending { responder, options });
 
-    let tool_call_id = request.tool_call.tool_call_id;
-    let title = request
-      .tool_call
-      .fields
-      .title
-      .unwrap_or_else(|| tool_call_id.to_string());
-    let event = AcpEvent::PermissionRequested {
-      request_id,
-      tool_call_id,
-      title,
-      options: request.options,
-    };
+    let event = permission_event(request_id, request);
     if events.unbounded_send(event).is_err() {
       self.cancel_all()?;
     }
@@ -96,8 +85,75 @@ impl Permissions {
   }
 }
 
+fn permission_event(request_id: u64, request: RequestPermissionRequest) -> AcpEvent {
+  let tool_call_id = request.tool_call.tool_call_id;
+  let fields = request.tool_call.fields;
+  let title = fields.title.unwrap_or_else(|| tool_call_id.to_string());
+  let diffs = fields
+    .content
+    .unwrap_or_default()
+    .into_iter()
+    .filter_map(|block| match block {
+      ToolCallContent::Diff(diff) => Some(FileDiff {
+        path: diff.path,
+        old_text: diff.old_text,
+        new_text: diff.new_text,
+      }),
+      _ => None,
+    })
+    .collect();
+  AcpEvent::PermissionRequested {
+    request_id,
+    tool_call_id,
+    title,
+    options: request.options,
+    diffs,
+  }
+}
+
 fn cancel(responder: Reply) -> acp::Result<()> {
   responder.respond(RequestPermissionResponse::new(
     RequestPermissionOutcome::Cancelled,
   ))
+}
+
+#[cfg(test)]
+mod tests {
+  use agent_client_protocol::v1::schema::{
+    Diff, RequestPermissionRequest, ToolCallContent, ToolCallUpdate, ToolCallUpdateFields,
+  };
+
+  use super::permission_event;
+  use crate::{AcpEvent, FileDiff};
+
+  #[test]
+  fn permission_preserves_edits_and_new_files_in_order_and_skips_other_content() {
+    let fields = ToolCallUpdateFields::new().content(vec![
+      Diff::new("/project/edit.txt", "alpha\nBETA\ngamma\n")
+        .old_text("alpha\nbeta\ngamma\n")
+        .into(),
+      ToolCallContent::from("description"),
+      Diff::new("/project/new.txt", "hello").into(),
+    ]);
+    let request =
+      RequestPermissionRequest::new("session", ToolCallUpdate::new("edit", fields), vec![]);
+    let AcpEvent::PermissionRequested { diffs, .. } = permission_event(7, request) else {
+      panic!("expected permission request");
+    };
+    assert_eq!(
+      diffs,
+      vec![
+        FileDiff {
+          path: "/project/edit.txt".into(),
+          old_text: Some("alpha\nbeta\ngamma\n".into()),
+          new_text: "alpha\nBETA\ngamma\n".into(),
+        },
+        FileDiff {
+          path: "/project/new.txt".into(),
+          old_text: None,
+          new_text: "hello".into(),
+        },
+      ]
+    );
+  }
 }

@@ -11,6 +11,7 @@ use plintel_app::conversation::{
   Conversation, EventEffect, PermissionCard, SessionStatus, ToolCallState, TranscriptItem,
 };
 use plintel_ui::components::button::{Button, ButtonVariant};
+use plintel_ui::components::markdown::Markdown;
 use plintel_ui::components::scroll_area::ScrollArea;
 use plintel_ui::components::selection::{SelectableText, SelectionArea};
 use plintel_ui::components::textarea::{Textarea, TextareaState};
@@ -479,10 +480,7 @@ impl ProjectView {
       TranscriptItem::Agent(text) => div()
         .w_full()
         .min_w_0()
-        .child(SelectableText::new(
-          ("transcript-item", index),
-          text.clone(),
-        ))
+        .child(Markdown::new(("transcript-item", index), text.clone()))
         .into_any_element(),
       TranscriptItem::Notice(text) => div()
         .w_full()

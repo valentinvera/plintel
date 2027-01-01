@@ -129,6 +129,173 @@ fn parse_version(output: &str) -> Option<String> {
     .map(str::to_owned)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoginStatus {
+  SignedIn,
+  SignedOut,
+  Unknown,
+}
+
+/// Check the CLI's login state off the UI thread, discarding all command output.
+pub fn login_status(kind: AgentKind, cli: &Path) -> LoginStatus {
+  probe_login(kind, cli, Duration::from_secs(5)).unwrap_or(LoginStatus::Unknown)
+}
+
+fn probe_login(kind: AgentKind, cli: &Path, timeout: Duration) -> Option<LoginStatus> {
+  let args = match kind {
+    AgentKind::Codex => ["login", "status"],
+    AgentKind::ClaudeCode => ["auth", "status"],
+    AgentKind::OpenCode => ["auth", "list"],
+  };
+  // Drain concurrently so a full pipe can't stall the CLI. Only the verdict
+  // leaves the reader, even if a descendant holds the pipe open past exit.
+  let (mut reader, writer) = io::pipe().ok()?;
+  let (sender, receiver) = mpsc::channel();
+  thread::Builder::new()
+    .spawn(move || {
+      let mut output = String::new();
+      if reader.read_to_string(&mut output).is_ok() {
+        let _ = sender.send(parse_login(kind, &output));
+      }
+    })
+    .ok()?;
+  let deadline = Instant::now() + timeout;
+  let stderr = if kind == AgentKind::Codex {
+    Some(writer.try_clone().ok()?)
+  } else {
+    None
+  };
+  let mut child = {
+    let mut command = login_command(cli);
+    command.args(args).stdout(writer);
+    if let Some(stderr) = stderr {
+      command.stderr(stderr);
+    }
+    command.spawn().ok()?
+  };
+  let result = receiver.recv_timeout(deadline.saturating_duration_since(Instant::now()));
+  if result.is_err() {
+    kill_tree(child.id());
+    let _ = child.kill();
+    let _ = child.wait();
+    return None;
+  }
+  let Ok(Some(status)) = wait_until(&mut child, deadline) else {
+    kill_tree(child.id());
+    return None;
+  };
+  match (kind, status.code()?) {
+    (_, 0) | (AgentKind::ClaudeCode, _) => result.ok(),
+    (AgentKind::Codex, _) => Some(LoginStatus::SignedOut),
+    (AgentKind::OpenCode, _) => None,
+  }
+}
+
+fn parse_login(kind: AgentKind, output: &str) -> LoginStatus {
+  use LoginStatus::*;
+  match kind {
+    AgentKind::Codex if output.contains("Logged in") => SignedIn,
+    AgentKind::Codex => Unknown,
+    AgentKind::OpenCode if output.lines().any(|line| line.trim().ends_with("stored")) => SignedIn,
+    AgentKind::OpenCode => SignedOut,
+    AgentKind::ClaudeCode => {
+      // Match a complete boolean field, not a quoted value or a prefix.
+      let value = output
+        .split_once("\"loggedIn\"")
+        .and_then(|(_, rest)| rest.trim_start().strip_prefix(':'))
+        .and_then(|rest| rest.split_once([',', '}']));
+      match value.map(|(value, _)| value.trim()) {
+        Some("true") => SignedIn,
+        Some("false") => SignedOut,
+        _ => Unknown,
+      }
+    }
+  }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum LoginError {
+  InteractiveOnly,
+  SpawnFailed,
+}
+
+/// A browser login and its helpers. Cancel or drop it on a worker thread.
+pub struct LoginProcess {
+  child: Child,
+  cancelled: bool,
+}
+
+/// Start a non-interactive browser login with all standard streams disconnected.
+pub fn start_login(kind: AgentKind, cli: &Path) -> Result<LoginProcess, LoginError> {
+  let args: &[&str] = match kind {
+    AgentKind::Codex => &["login"],
+    AgentKind::ClaudeCode => &["auth", "login", "--claudeai"],
+    AgentKind::OpenCode => return Err(LoginError::InteractiveOnly),
+  };
+  let child = login_command(cli)
+    .args(args)
+    .stdout(Stdio::null())
+    .spawn()
+    .map_err(|_| LoginError::SpawnFailed)?;
+  Ok(LoginProcess {
+    child,
+    cancelled: false,
+  })
+}
+
+impl LoginProcess {
+  pub fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+    self.child.try_wait()
+  }
+
+  pub fn cancel(&mut self) {
+    if !self.cancelled {
+      self.cancelled = true;
+      kill_tree(self.child.id());
+      let _ = self.child.kill();
+      let _ = self.child.wait();
+    }
+  }
+}
+
+impl Drop for LoginProcess {
+  fn drop(&mut self) {
+    self.cancel();
+  }
+}
+
+fn login_command(cli: &Path) -> Command {
+  let mut command = Command::new(cli);
+  command.stdin(Stdio::null()).stderr(Stdio::null());
+  #[cfg(unix)]
+  {
+    use std::os::unix::process::CommandExt;
+    command.process_group(0);
+  }
+  #[cfg(windows)]
+  {
+    use std::os::windows::process::CommandExt;
+    command.creation_flags(0x08000000); // CREATE_NO_WINDOW
+  }
+  command
+}
+
+fn kill_tree(pid: u32) {
+  // Child::kill alone leaves the callback server alive behind a CLI wrapper.
+  #[cfg(unix)]
+  let _ = Command::new("/bin/kill")
+    .args(["-KILL", "--", &format!("-{pid}")])
+    .stdin(Stdio::null())
+    .stdout(Stdio::null())
+    .stderr(Stdio::null())
+    .status();
+  #[cfg(windows)]
+  let _ = login_command(Path::new("taskkill.exe"))
+    .args(["/F", "/T", "/PID", &pid.to_string()])
+    .stdout(Stdio::null())
+    .status();
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;
@@ -167,11 +334,171 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     let path = dir.join(name);
-    fs::write(&path, body).expect("write script");
+    // Isolate the writable descriptor from concurrent forks in other tests.
+    // Otherwise executing a just-written script can fail with ETXTBSY.
+    assert!(
+      Command::new("/bin/sh")
+        .args(["-c", r#"printf '%s' "$1" > "$0""#])
+        .arg(&path)
+        .arg(body)
+        .status()
+        .expect("write script")
+        .success()
+    );
     let mut permissions = fs::metadata(&path).expect("metadata").permissions();
     permissions.set_mode(0o755);
     fs::set_permissions(&path, permissions).expect("set permissions");
     path
+  }
+
+  #[cfg(unix)]
+  mod login {
+    use super::*;
+    use AgentKind::*;
+    use LoginStatus::*;
+
+    fn check(kind: AgentKind, body: &str) -> LoginStatus {
+      let dir = TempDir::new("status");
+      let cli = write_script(dir.path(), "cli", &format!("#!/bin/sh\n{body}\n"));
+      login_status(kind, &cli)
+    }
+
+    #[test]
+    fn codex_requires_a_successful_login_status_and_confirmation() {
+      assert_eq!(
+        check(
+          Codex,
+          r#"[ "$*" = "login status" ] && echo 'Logged in using ChatGPT' >&2"#
+        ),
+        SignedIn
+      );
+      assert_eq!(check(Codex, "echo 'Not logged in' >&2; exit 1"), SignedOut);
+      assert_eq!(check(Codex, "exit 0"), Unknown);
+    }
+
+    #[test]
+    fn claude_reads_the_boolean_even_on_nonzero_exit() {
+      assert_eq!(
+        check(
+          ClaudeCode,
+          r#"[ "$*" = "auth status" ] && echo '{"loggedIn":true,"other":false}'"#
+        ),
+        SignedIn
+      );
+      assert_eq!(
+        check(ClaudeCode, r#"echo '{ "loggedIn" : false }'; exit 1"#),
+        SignedOut
+      );
+      for body in [
+        r#"echo '{"loggedIn":"true"}'"#,
+        r#"echo '{"loggedIn":falsehood}'"#,
+        "exit 1",
+      ] {
+        assert_eq!(check(ClaudeCode, body), Unknown);
+      }
+    }
+
+    #[test]
+    fn opencode_requires_success_and_a_stored_connection() {
+      assert_eq!(
+        check(
+          OpenCode,
+          r#"[ "$*" = "auth list" ] && printf 'header\n  connection stored  \nfooter\n'"#
+        ),
+        SignedIn
+      );
+      assert_eq!(check(OpenCode, "echo 'stored connections'"), SignedOut);
+      assert_eq!(check(OpenCode, "echo stored; exit 1"), Unknown);
+    }
+
+    #[test]
+    fn status_spawn_failure_and_timeout_are_unknown_for_every_agent() {
+      let dir = TempDir::new("status-timeout");
+      let cli = write_script(dir.path(), "slow", "#!/bin/sh\nsleep 15\n");
+      let started = Instant::now();
+      thread::scope(|scope| {
+        for kind in AgentKind::ALL {
+          assert_eq!(login_status(kind, &dir.path().join("missing")), Unknown);
+          let cli = &cli;
+          scope.spawn(move || assert_eq!(login_status(kind, cli), Unknown));
+        }
+      });
+      assert!(started.elapsed() >= Duration::from_secs(5));
+      assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn browser_login_uses_agent_specific_arguments_and_no_input() {
+      let dir = TempDir::new("browser-login");
+      let cli = write_script(
+        dir.path(),
+        "cli",
+        r#"#!/bin/sh
+if read -r line; then exit 1; fi
+printf '%s\n' "$@" > "$0.args"
+"#,
+      );
+      for (kind, expected) in [
+        (Codex, "login\n"),
+        (ClaudeCode, "auth\nlogin\n--claudeai\n"),
+      ] {
+        let mut process = start_login(kind, &cli).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while process.try_wait().unwrap().is_none() {
+          assert!(Instant::now() < deadline);
+          thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+          fs::read_to_string(cli.with_extension("args")).unwrap(),
+          expected
+        );
+      }
+    }
+
+    #[test]
+    fn opencode_login_is_rejected_without_spawning() {
+      let dir = TempDir::new("interactive");
+      let cli = write_script(dir.path(), "cli", "#!/bin/sh\ntouch \"$0.ran\"\n");
+      assert!(matches!(
+        start_login(OpenCode, &cli),
+        Err(LoginError::InteractiveOnly)
+      ));
+      assert!(!cli.with_extension("ran").exists());
+      assert!(matches!(
+        start_login(Codex, &dir.path().join("missing")),
+        Err(LoginError::SpawnFailed)
+      ));
+    }
+
+    #[test]
+    fn cancel_and_drop_kill_the_whole_login_group() {
+      let dir = TempDir::new("login-group");
+      for name in ["cancel", "drop"] {
+        let cli = write_script(
+          dir.path(),
+          name,
+          r#"#!/bin/sh
+( : > "$0.ready"; sleep 0.4; : > "$0.survived" ) &
+wait
+"#,
+        );
+        let mut process = start_login(Codex, &cli).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !cli.with_extension("ready").exists() {
+          assert!(Instant::now() < deadline);
+          thread::sleep(Duration::from_millis(10));
+        }
+        assert!(process.try_wait().unwrap().is_none());
+        if name == "cancel" {
+          process.cancel();
+          assert!(process.try_wait().unwrap().is_some());
+        } else {
+          drop(process);
+        }
+        thread::sleep(Duration::from_millis(500));
+        assert!(!cli.with_extension("survived").exists());
+      }
+    }
   }
 
   #[test]

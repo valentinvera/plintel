@@ -8,7 +8,7 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use plintel_acp::{AcpClient, AcpConfig, AcpEvent, PermissionAnswer, PermissionOptionId};
 use plintel_app::conversation::{
-  Conversation, EventEffect, PermissionCard, SessionStatus, TranscriptItem,
+  Conversation, EventEffect, PermissionCard, SessionStatus, ToolCallState, TranscriptItem,
 };
 use plintel_ui::components::button::{Button, ButtonVariant};
 use plintel_ui::components::scroll_area::ScrollArea;
@@ -48,9 +48,9 @@ impl ProjectView {
   ) -> Self {
     let has_opencode = opencode.is_some();
     let conversation = if has_opencode {
-      Conversation::new()
+      Conversation::new(project.clone())
     } else {
-      Conversation::not_installed()
+      Conversation::not_installed(project.clone())
     };
     let composer = cx.new(|cx| {
       TextareaState::new(window, cx)
@@ -198,7 +198,20 @@ impl ProjectView {
           tracing::warn!(%error, "failed to answer permission request");
         }
       }
+      EventEffect::CancelTurn => {
+        if let Some(client) = self.client.as_ref()
+          && let Err(error) = client.cancel()
+        {
+          tracing::warn!(%error, "failed to cancel ACP turn");
+        }
+      }
     }
+  }
+
+  fn stop(&mut self, cx: &mut Context<Self>) {
+    let effect = self.conversation.request_stop();
+    self.perform_effect(effect);
+    cx.notify();
   }
 
   fn answer_permission(
@@ -490,6 +503,36 @@ impl ProjectView {
         ))
         .into_any_element(),
       TranscriptItem::Permission(card) => self.render_permission_card(index, card, cx),
+      TranscriptItem::ToolCall(row) => {
+        let status_color = match row.state {
+          ToolCallState::Done => self.theme.success,
+          ToolCallState::Failed => self.theme.destructive,
+          ToolCallState::Running | ToolCallState::Cancelled => self.theme.muted_foreground,
+        };
+        div()
+          .w_full()
+          .min_w_0()
+          .flex()
+          .items_center()
+          .gap_3()
+          .child(
+            div()
+              .flex_1()
+              .min_w_0()
+              .truncate()
+              .child(SelectableText::new(
+                ("transcript-item", index),
+                row.label(&self.project),
+              )),
+          )
+          .child(
+            div()
+              .flex_shrink_0()
+              .text_color(status_color)
+              .child(row.state.label()),
+          )
+          .into_any_element()
+      }
       TranscriptItem::Divider(text) => div()
         .flex()
         .items_center()
@@ -603,10 +646,22 @@ impl ProjectView {
 
   fn render_composer(&self, cx: &mut Context<Self>) -> impl IntoElement {
     let can_send = self.can_send(cx);
+    let working = self.conversation.status() == SessionStatus::Working;
     let border = if self.composer_focused {
       self.theme.ring
     } else {
       self.theme.border
+    };
+    let action_button = if working {
+      Button::new("stop-turn")
+        .variant(ButtonVariant::Outline)
+        .label("Stop")
+        .on_click(cx.listener(|this, _, _, cx| this.stop(cx)))
+    } else {
+      Button::new("send-prompt")
+        .label("Send")
+        .disabled(!can_send)
+        .on_click(cx.listener(|this, _, window, cx| this.send(window, cx)))
     };
 
     div()
@@ -639,6 +694,11 @@ impl ProjectView {
               .border_color(border)
               .bg(self.theme.card)
               .text_color(self.theme.card_foreground)
+              .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                if event.keystroke.key == "escape" {
+                  this.stop(cx);
+                }
+              }))
               .child(
                 div().flex_1().min_w_0().child(
                   Textarea::new(&self.composer)
@@ -646,12 +706,7 @@ impl ProjectView {
                     .aria_label("Message OpenCode"),
                 ),
               )
-              .child(
-                Button::new("send-prompt")
-                  .label("Send")
-                  .disabled(!can_send)
-                  .on_click(cx.listener(|this, _, window, cx| this.send(window, cx))),
-              ),
+              .child(action_button),
           ),
       )
   }

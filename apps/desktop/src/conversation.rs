@@ -3,7 +3,12 @@
 //! The view owns the ACP client and transport; this module owns what changed
 //! and what the user should see.
 
-use plintel_acp::{AcpEvent, PermissionOptionId, PermissionOptionKind};
+use std::path::{Path, PathBuf};
+
+use plintel_acp::{
+  AcpEvent, PermissionOptionId, PermissionOptionKind, StopReason, ToolCallId, ToolCallStatus,
+  ToolKind,
+};
 
 /// Guidance shown when the agent requires authentication.
 pub const AUTH_REQUIRED_MESSAGE: &str = "OpenCode needs you to sign in. Run `opencode auth login` in a terminal, then restart the session.";
@@ -77,12 +82,132 @@ pub struct PermissionCard {
 impl PermissionCard {
   /// The muted one-line record for a resolved card, or `None` while pending.
   pub fn result_line(&self) -> Option<String> {
+    let title = self.title.trim_end();
     match &self.outcome {
       PermissionOutcome::Pending => None,
-      PermissionOutcome::Answered { option_name } => Some(format!("{}: {option_name}", self.title)),
-      PermissionOutcome::Cancelled => Some(format!("{}: cancelled", self.title)),
+      PermissionOutcome::Answered { option_name } => Some(format!("{title}: {option_name}")),
+      PermissionOutcome::Cancelled => Some(format!("{title}: cancelled")),
     }
   }
+}
+
+/// Display state of a tool call row in the transcript.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ToolCallState {
+  /// Pending or in progress.
+  Running,
+  /// Completed successfully.
+  Done,
+  /// Failed with an error.
+  Failed,
+  /// Cancelled by stopping the turn.
+  Cancelled,
+}
+
+impl ToolCallState {
+  fn from_status(status: ToolCallStatus) -> Self {
+    match status {
+      ToolCallStatus::Completed => Self::Done,
+      ToolCallStatus::Failed => Self::Failed,
+      _ => Self::Running,
+    }
+  }
+
+  /// Status copy shown on the right of the row.
+  pub const fn label(self) -> &'static str {
+    match self {
+      Self::Running => "Running",
+      Self::Done => "Done",
+      Self::Failed => "Failed",
+      Self::Cancelled => "Cancelled",
+    }
+  }
+}
+
+/// One compact tool call row in the transcript.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ToolCallRow {
+  pub id: ToolCallId,
+  pub title: String,
+  pub kind: ToolKind,
+  pub locations: Vec<PathBuf>,
+  pub state: ToolCallState,
+  pub command: Option<String>,
+}
+
+impl ToolCallRow {
+  /// Human-readable verb for the tool kind.
+  pub const fn verb(&self) -> &'static str {
+    match self.kind {
+      ToolKind::Read => "Read",
+      ToolKind::Edit => "Edit",
+      ToolKind::Delete => "Delete",
+      ToolKind::Move => "Move",
+      ToolKind::Search => "Search",
+      ToolKind::Execute => "Run",
+      ToolKind::Think => "Think",
+      ToolKind::Fetch => "Fetch",
+      ToolKind::SwitchMode | ToolKind::Other => "Tool",
+      _ => "Tool",
+    }
+  }
+
+  /// The row label: verb plus the shell command, a location, or a non-empty title.
+  pub fn label(&self, project_root: &Path) -> String {
+    let verb = self.verb();
+    let target = if self.kind == ToolKind::Execute {
+      self
+        .command
+        .as_deref()
+        .filter(|command| !command.is_empty())
+        .map(truncate_command)
+        .or_else(|| self.title_target(true))
+        .or_else(|| self.location_target(project_root))
+    } else {
+      self
+        .location_target(project_root)
+        .or_else(|| self.title_target(false))
+    };
+    match target {
+      Some(target) => format!("{verb} {target}"),
+      None => verb.to_owned(),
+    }
+  }
+
+  fn location_target(&self, project_root: &Path) -> Option<String> {
+    self.locations.iter().find_map(|path| {
+      let display = display_path(path, project_root);
+      (!display.is_empty()).then_some(display)
+    })
+  }
+
+  fn title_target(&self, skip_generic_shell: bool) -> Option<String> {
+    let title = self.title.trim();
+    if title.is_empty() || (skip_generic_shell && title == "shell") {
+      return None;
+    }
+    Some(title.to_owned())
+  }
+}
+
+fn truncate_command(command: &str) -> String {
+  const MAX_COMMAND_CHARS: usize = 80;
+  if command.chars().count() > MAX_COMMAND_CHARS {
+    let mut truncated = command.chars().take(MAX_COMMAND_CHARS).collect::<String>();
+    truncated.push('…');
+    truncated
+  } else {
+    command.to_owned()
+  }
+}
+
+fn display_path(path: &Path, project_root: &Path) -> String {
+  if !project_root.as_os_str().is_empty()
+    && let Ok(relative) = path.strip_prefix(project_root)
+  {
+    return relative.display().to_string();
+  }
+  path.display().to_string()
 }
 
 /// One entry in the conversation transcript.
@@ -98,6 +223,8 @@ pub enum TranscriptItem {
   Error(String),
   /// An inline permission request card or its resolved record.
   Permission(PermissionCard),
+  /// A compact tool call row.
+  ToolCall(ToolCallRow),
   /// A visual break between sessions.
   Divider(String),
 }
@@ -112,25 +239,32 @@ pub enum EventEffect {
     request_id: u64,
     option_id: PermissionOptionId,
   },
+  /// Cancel the current turn on the agent.
+  CancelTurn,
 }
 
 /// Retained conversation state for one project view.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Conversation {
+  project_root: PathBuf,
   status: SessionStatus,
   items: Vec<TranscriptItem>,
-  active_agent: Option<usize>,
+  stop_requested: bool,
 }
 
 impl Conversation {
   /// Starts a new conversation that waits for its first session.
-  pub fn new() -> Self {
-    Self::default()
+  pub fn new(project_root: impl Into<PathBuf>) -> Self {
+    Self {
+      project_root: project_root.into(),
+      ..Self::default()
+    }
   }
 
   /// Represents a project opened without an installed OpenCode executable.
-  pub fn not_installed() -> Self {
+  pub fn not_installed(project_root: impl Into<PathBuf>) -> Self {
     Self {
+      project_root: project_root.into(),
       status: SessionStatus::NotInstalled,
       ..Self::default()
     }
@@ -149,8 +283,18 @@ impl Conversation {
   /// Records a user prompt immediately and marks the turn as running.
   pub fn begin_prompt(&mut self, text: impl Into<String>) {
     self.items.push(TranscriptItem::User(text.into()));
-    self.active_agent = None;
+    self.stop_requested = false;
     self.status = SessionStatus::Working;
+  }
+
+  /// Requests cancellation of the running turn. Returns [`EventEffect::CancelTurn`]
+  /// once per working turn; repeated calls and calls outside a working turn do nothing.
+  pub fn request_stop(&mut self) -> EventEffect {
+    if self.status != SessionStatus::Working || self.stop_requested {
+      return EventEffect::None;
+    }
+    self.stop_requested = true;
+    EventEffect::CancelTurn
   }
 
   /// Keeps the transcript and starts a fresh session below a divider.
@@ -159,7 +303,7 @@ impl Conversation {
     self
       .items
       .push(TranscriptItem::Divider("New session".into()));
-    self.active_agent = None;
+    self.stop_requested = false;
     self.status = SessionStatus::Starting;
   }
 
@@ -207,13 +351,34 @@ impl Conversation {
     }
   }
 
+  fn cancel_running_tool_calls(&mut self) {
+    for item in &mut self.items {
+      if let TranscriptItem::ToolCall(row) = item
+        && row.state == ToolCallState::Running
+      {
+        row.state = ToolCallState::Cancelled;
+      }
+    }
+  }
+
+  fn tool_call_mut(&mut self, id: &ToolCallId) -> Option<&mut ToolCallRow> {
+    self.items.iter_mut().find_map(|item| match item {
+      TranscriptItem::ToolCall(row) if &row.id == id => Some(row),
+      _ => None,
+    })
+  }
+
+  fn tool_call_title(&self, id: &ToolCallId) -> Option<String> {
+    self.items.iter().find_map(|item| match item {
+      TranscriptItem::ToolCall(row) if &row.id == id => Some(row.label(&self.project_root)),
+      _ => None,
+    })
+  }
+
   /// Applies one agent event to the transcript and status.
   pub fn apply_event(&mut self, event: AcpEvent) -> EventEffect {
     match event {
-      AcpEvent::Initialized { .. }
-      | AcpEvent::AgentThoughtChunk(_)
-      | AcpEvent::ToolCall { .. }
-      | AcpEvent::ToolCallUpdate { .. } => EventEffect::None,
+      AcpEvent::Initialized { .. } | AcpEvent::AgentThoughtChunk(_) => EventEffect::None,
       AcpEvent::SessionStarted { .. } => {
         if self.status == SessionStatus::Starting {
           self.status = SessionStatus::Ready;
@@ -224,11 +389,67 @@ impl Conversation {
         self.append_agent_text(&text);
         EventEffect::None
       }
+      AcpEvent::ToolCall {
+        id,
+        title,
+        kind,
+        status,
+        locations,
+        command,
+      } => {
+        let state = ToolCallState::from_status(status);
+        if let Some(row) = self.tool_call_mut(&id) {
+          row.title = title;
+          row.kind = kind;
+          row.locations = locations;
+          row.state = state;
+          row.command = command;
+        } else {
+          self.items.push(TranscriptItem::ToolCall(ToolCallRow {
+            id,
+            title,
+            kind,
+            locations,
+            state,
+            command,
+          }));
+        }
+        EventEffect::None
+      }
+      AcpEvent::ToolCallUpdate {
+        id,
+        title,
+        kind,
+        status,
+        locations,
+        command,
+      } => {
+        if let Some(row) = self.tool_call_mut(&id) {
+          if let Some(title) = title {
+            row.title = title;
+          }
+          if let Some(kind) = kind {
+            row.kind = kind;
+          }
+          if let Some(status) = status {
+            row.state = ToolCallState::from_status(status);
+          }
+          if let Some(locations) = locations {
+            row.locations = locations;
+          }
+          if let Some(command) = command {
+            row.command = Some(command);
+          }
+        }
+        EventEffect::None
+      }
       AcpEvent::PermissionRequested {
         request_id,
+        tool_call_id,
         title,
         options,
       } => {
+        let title = self.tool_call_title(&tool_call_id).unwrap_or(title);
         let options = options
           .into_iter()
           .map(|option| PermissionChoice {
@@ -248,16 +469,20 @@ impl Conversation {
         }));
         EventEffect::None
       }
-      AcpEvent::TurnEnded { .. } => {
+      AcpEvent::TurnEnded { stop_reason } => {
         self.cancel_pending_permissions();
+        if stop_reason == StopReason::Cancelled {
+          self.items.push(TranscriptItem::Notice("Stopped".into()));
+          self.cancel_running_tool_calls();
+        }
         self.status = SessionStatus::Ready;
-        self.active_agent = None;
+        self.stop_requested = false;
         EventEffect::None
       }
       AcpEvent::AuthRequired { .. } => {
         self.cancel_pending_permissions();
         self.status = SessionStatus::AuthRequired;
-        self.active_agent = None;
+        self.stop_requested = false;
         EventEffect::None
       }
       AcpEvent::Error(message) => {
@@ -266,6 +491,7 @@ impl Conversation {
         if self.status == SessionStatus::Working {
           self.status = SessionStatus::Ready;
         }
+        self.stop_requested = false;
         EventEffect::None
       }
       AcpEvent::Exited => {
@@ -278,35 +504,36 @@ impl Conversation {
         ) {
           self.status = SessionStatus::Exited;
         }
-        self.active_agent = None;
+        self.stop_requested = false;
         EventEffect::None
       }
     }
   }
 
   fn append_agent_text(&mut self, text: &str) {
-    if let Some(index) = self.active_agent
-      && let Some(TranscriptItem::Agent(message)) = self.items.get_mut(index)
-    {
+    if let Some(TranscriptItem::Agent(message)) = self.items.last_mut() {
       message.push_str(text);
       return;
     }
-    let index = self.items.len();
     self.items.push(TranscriptItem::Agent(text.to_owned()));
-    self.active_agent = Some(index);
   }
 }
 
 #[cfg(test)]
 mod tests {
+  use std::path::{Path, PathBuf};
+
   use plintel_acp::{
     AcpEvent, PermissionOption, PermissionOptionKind, StopReason, ToolCallId, ToolCallStatus,
+    ToolKind,
   };
 
   use super::{
     AUTH_REQUIRED_MESSAGE, Conversation, EventEffect, PermissionCard, PermissionChoice,
-    PermissionOutcome, SessionStatus, TranscriptItem,
+    PermissionOutcome, SessionStatus, ToolCallRow, ToolCallState, TranscriptItem,
   };
+
+  const PROJECT_ROOT: &str = "/project";
 
   fn permission_options() -> Vec<PermissionOption> {
     vec![
@@ -315,16 +542,57 @@ mod tests {
     ]
   }
 
-  fn request(id: u64, title: &str) -> AcpEvent {
+  fn request_for(id: u64, tool_call_id: &str, title: &str) -> AcpEvent {
     AcpEvent::PermissionRequested {
       request_id: id,
+      tool_call_id: ToolCallId::new(tool_call_id),
       title: title.into(),
       options: permission_options(),
     }
   }
 
+  fn request(id: u64, title: &str) -> AcpEvent {
+    request_for(id, "missing", title)
+  }
+
+  fn tool_call(
+    id: &str,
+    title: &str,
+    kind: ToolKind,
+    status: ToolCallStatus,
+    locations: Vec<PathBuf>,
+    command: Option<&str>,
+  ) -> AcpEvent {
+    AcpEvent::ToolCall {
+      id: ToolCallId::new(id),
+      title: title.into(),
+      kind,
+      status,
+      locations,
+      command: command.map(str::to_owned),
+    }
+  }
+
+  fn tool_call_update(
+    id: &str,
+    title: Option<&str>,
+    kind: Option<ToolKind>,
+    status: Option<ToolCallStatus>,
+    locations: Option<Vec<PathBuf>>,
+    command: Option<&str>,
+  ) -> AcpEvent {
+    AcpEvent::ToolCallUpdate {
+      id: ToolCallId::new(id),
+      title: title.map(str::to_owned),
+      kind,
+      status,
+      locations,
+      command: command.map(str::to_owned),
+    }
+  }
+
   fn started() -> Conversation {
-    let mut conversation = Conversation::new();
+    let mut conversation = Conversation::new(PROJECT_ROOT);
     let effect = conversation.apply_event(AcpEvent::SessionStarted {
       session_id: "session".into(),
     });
@@ -355,6 +623,29 @@ mod tests {
         TranscriptItem::Agent("Hello".into()),
       ]
     );
+  }
+
+  #[test]
+  fn agent_text_does_not_merge_across_tool_calls() {
+    let mut conversation = started();
+    conversation.apply_event(AcpEvent::AgentMessageChunk("Before.".into()));
+    conversation.apply_event(tool_call(
+      "call",
+      "Read file",
+      ToolKind::Read,
+      ToolCallStatus::InProgress,
+      vec![PathBuf::from("/project/src/main.rs")],
+      None,
+    ));
+    conversation.apply_event(AcpEvent::AgentMessageChunk("After.".into()));
+
+    assert_eq!(conversation.items().len(), 3);
+    assert!(matches!(&conversation.items()[0], TranscriptItem::Agent(text) if text == "Before."));
+    assert!(matches!(
+      &conversation.items()[1],
+      TranscriptItem::ToolCall(_)
+    ));
+    assert!(matches!(&conversation.items()[2], TranscriptItem::Agent(text) if text == "After."));
   }
 
   #[test]
@@ -646,19 +937,434 @@ mod tests {
         auth_methods: Vec::new(),
       },
       AcpEvent::AgentThoughtChunk("thinking".into()),
-      AcpEvent::ToolCall {
-        id: ToolCallId::new("call"),
-        title: "Read file".into(),
-        status: ToolCallStatus::InProgress,
-      },
-      AcpEvent::ToolCallUpdate {
-        id: ToolCallId::new("call"),
-        status: Some(ToolCallStatus::Completed),
-      },
+      tool_call_update(
+        "unknown",
+        Some("title"),
+        Some(ToolKind::Read),
+        Some(ToolCallStatus::Completed),
+        Some(vec![PathBuf::from("/project/src/main.rs")]),
+        None,
+      ),
     ] {
       assert_eq!(conversation.apply_event(event), EventEffect::None);
       assert_eq!(conversation, before);
     }
+  }
+
+  #[test]
+  fn tool_calls_are_created_and_updated_in_place() {
+    let mut conversation = started();
+    conversation.begin_prompt("Read a file");
+
+    assert_eq!(
+      conversation.apply_event(tool_call(
+        "call",
+        "Read file",
+        ToolKind::Read,
+        ToolCallStatus::InProgress,
+        vec![PathBuf::from("/project/src/main.rs")],
+        None,
+      )),
+      EventEffect::None
+    );
+    assert_eq!(
+      conversation.apply_event(tool_call_update(
+        "call",
+        Some("Read main module"),
+        Some(ToolKind::Edit),
+        Some(ToolCallStatus::Completed),
+        Some(vec![PathBuf::from("/project/src/lib.rs")]),
+        None,
+      )),
+      EventEffect::None
+    );
+
+    assert_eq!(conversation.items().len(), 2);
+    let TranscriptItem::ToolCall(row) = &conversation.items()[1] else {
+      panic!("expected a tool call row");
+    };
+    assert_eq!(row.title, "Read main module");
+    assert_eq!(row.kind, ToolKind::Edit);
+    assert_eq!(row.state, ToolCallState::Done);
+    assert_eq!(row.locations, vec![PathBuf::from("/project/src/lib.rs")]);
+    assert_eq!(row.label(Path::new(PROJECT_ROOT)), "Edit src/lib.rs");
+
+    conversation.apply_event(tool_call_update(
+      "call",
+      None,
+      None,
+      Some(ToolCallStatus::Failed),
+      None,
+      None,
+    ));
+    let TranscriptItem::ToolCall(row) = &conversation.items()[1] else {
+      panic!("expected a tool call row");
+    };
+    assert_eq!(row.title, "Read main module");
+    assert_eq!(row.kind, ToolKind::Edit);
+    assert_eq!(row.state, ToolCallState::Failed);
+    assert_eq!(row.locations, vec![PathBuf::from("/project/src/lib.rs")]);
+  }
+
+  #[test]
+  fn tool_call_labels_use_project_relative_locations_or_title() {
+    let mut conversation = started();
+    conversation.begin_prompt("Inspect");
+
+    conversation.apply_event(tool_call(
+      "inside",
+      "Read file",
+      ToolKind::Read,
+      ToolCallStatus::InProgress,
+      vec![
+        PathBuf::from("/project/src/main.rs"),
+        PathBuf::from("/project/src/other.rs"),
+      ],
+      None,
+    ));
+    conversation.apply_event(tool_call(
+      "outside",
+      "Read file",
+      ToolKind::Edit,
+      ToolCallStatus::InProgress,
+      vec![PathBuf::from("/tmp/pl-scratch/perm-test.txt")],
+      None,
+    ));
+    conversation.apply_event(tool_call(
+      "title",
+      "run tests",
+      ToolKind::Execute,
+      ToolCallStatus::InProgress,
+      Vec::new(),
+      None,
+    ));
+
+    let labels = conversation
+      .items()
+      .iter()
+      .filter_map(|item| match item {
+        TranscriptItem::ToolCall(row) => Some(row.label(Path::new(PROJECT_ROOT))),
+        _ => None,
+      })
+      .collect::<Vec<_>>();
+    assert_eq!(
+      labels,
+      vec![
+        "Read src/main.rs".to_owned(),
+        "Edit /tmp/pl-scratch/perm-test.txt".to_owned(),
+        "Run run tests".to_owned(),
+      ]
+    );
+  }
+
+  #[test]
+  fn shell_labels_use_the_command_and_truncate_long_commands() {
+    let long_command = format!("echo {}", "x".repeat(100));
+    let mut conversation = started();
+    conversation.begin_prompt("Inspect");
+
+    conversation.apply_event(tool_call(
+      "command",
+      "",
+      ToolKind::Execute,
+      ToolCallStatus::InProgress,
+      Vec::new(),
+      Some("cargo test"),
+    ));
+    conversation.apply_event(tool_call(
+      "long",
+      "",
+      ToolKind::Execute,
+      ToolCallStatus::InProgress,
+      Vec::new(),
+      Some(&long_command),
+    ));
+    conversation.apply_event(tool_call(
+      "located",
+      "Run",
+      ToolKind::Execute,
+      ToolCallStatus::InProgress,
+      vec![PathBuf::from("/project/script.sh")],
+      Some("cargo clippy"),
+    ));
+    conversation.apply_event(tool_call(
+      "fallback",
+      "shell",
+      ToolKind::Execute,
+      ToolCallStatus::InProgress,
+      vec![PathBuf::from("/project/script.sh")],
+      None,
+    ));
+
+    let labels = conversation
+      .items()
+      .iter()
+      .filter_map(|item| match item {
+        TranscriptItem::ToolCall(row) => Some(row.label(Path::new(PROJECT_ROOT))),
+        _ => None,
+      })
+      .collect::<Vec<_>>();
+    let truncated = format!("Run echo {}", "x".repeat(75)) + "…";
+    assert_eq!(
+      labels,
+      vec![
+        "Run cargo test".to_owned(),
+        truncated,
+        "Run cargo clippy".to_owned(),
+        "Run script.sh".to_owned(),
+      ]
+    );
+  }
+
+  #[test]
+  fn opencode_shell_payload_shows_the_command_after_the_update() {
+    let project_root = Path::new("/tmp/pl-scratch");
+    let mut conversation = Conversation::new(project_root);
+    conversation.begin_prompt("List files");
+    assert_eq!(
+      conversation.apply_event(tool_call(
+        "call",
+        "shell",
+        ToolKind::Execute,
+        ToolCallStatus::InProgress,
+        vec![PathBuf::from("/tmp/pl-scratch")],
+        None,
+      )),
+      EventEffect::None
+    );
+    let TranscriptItem::ToolCall(row) = &conversation.items()[1] else {
+      panic!("expected a tool call row");
+    };
+    assert_eq!(row.label(project_root), "Run");
+
+    assert_eq!(
+      conversation.apply_event(tool_call_update(
+        "call",
+        Some("ls"),
+        None,
+        None,
+        Some(vec![PathBuf::from("/tmp/pl-scratch")]),
+        Some("ls"),
+      )),
+      EventEffect::None
+    );
+    let TranscriptItem::ToolCall(row) = &conversation.items()[1] else {
+      panic!("expected a tool call row");
+    };
+    assert_eq!(row.label(project_root), "Run ls");
+  }
+
+  #[test]
+  fn read_and_edit_ignore_the_project_root_location_and_use_title() {
+    let project_root = Path::new("/tmp/pl-scratch");
+    let mut conversation = Conversation::new(project_root);
+    conversation.begin_prompt("Inspect");
+    conversation.apply_event(tool_call(
+      "read",
+      "main.rs",
+      ToolKind::Read,
+      ToolCallStatus::InProgress,
+      vec![PathBuf::from("/tmp/pl-scratch")],
+      None,
+    ));
+    conversation.apply_event(tool_call(
+      "edit",
+      "Update main.rs",
+      ToolKind::Edit,
+      ToolCallStatus::InProgress,
+      vec![PathBuf::from("/tmp/pl-scratch")],
+      None,
+    ));
+
+    let labels = conversation
+      .items()
+      .iter()
+      .filter_map(|item| match item {
+        TranscriptItem::ToolCall(row) => Some(row.label(project_root)),
+        _ => None,
+      })
+      .collect::<Vec<_>>();
+    assert_eq!(
+      labels,
+      vec!["Read main.rs".to_owned(), "Edit Update main.rs".to_owned()]
+    );
+  }
+
+  #[test]
+  fn shell_without_details_uses_only_the_verb_and_has_no_space_before_colon() {
+    let mut conversation = started();
+    conversation.begin_prompt("Inspect");
+    conversation.apply_event(tool_call(
+      "shell",
+      "",
+      ToolKind::Execute,
+      ToolCallStatus::InProgress,
+      Vec::new(),
+      None,
+    ));
+    conversation.apply_event(AcpEvent::PermissionRequested {
+      request_id: 7,
+      tool_call_id: ToolCallId::new("shell"),
+      title: "Run".into(),
+      options: vec![PermissionOption::new(
+        "allow",
+        "Allow once",
+        PermissionOptionKind::AllowOnce,
+      )],
+    });
+
+    let TranscriptItem::ToolCall(row) = &conversation.items()[1] else {
+      panic!("expected a tool call row");
+    };
+    assert_eq!(row.label(Path::new(PROJECT_ROOT)), "Run");
+    let TranscriptItem::Permission(card) = &conversation.items()[2] else {
+      panic!("expected a permission card");
+    };
+    assert_eq!(card.title, "Run");
+
+    conversation.answer_permission(7, "allow".into());
+    let TranscriptItem::Permission(card) = &conversation.items()[2] else {
+      panic!("expected a permission card");
+    };
+    assert_eq!(card.result_line().as_deref(), Some("Run: Allow once"));
+  }
+
+  #[test]
+  fn tool_kinds_map_to_verbs() {
+    for (kind, verb) in [
+      (ToolKind::Read, "Read"),
+      (ToolKind::Edit, "Edit"),
+      (ToolKind::Delete, "Delete"),
+      (ToolKind::Move, "Move"),
+      (ToolKind::Search, "Search"),
+      (ToolKind::Execute, "Run"),
+      (ToolKind::Think, "Think"),
+      (ToolKind::Fetch, "Fetch"),
+      (ToolKind::SwitchMode, "Tool"),
+      (ToolKind::Other, "Tool"),
+    ] {
+      let row = ToolCallRow {
+        id: ToolCallId::new("call"),
+        title: "file".into(),
+        kind,
+        locations: Vec::new(),
+        state: ToolCallState::Running,
+        command: None,
+      };
+      assert_eq!(row.verb(), verb);
+    }
+  }
+
+  #[test]
+  fn permission_cards_use_linked_tool_call_title_or_request_title() {
+    let mut conversation = started();
+    conversation.begin_prompt("Edit a file");
+    conversation.apply_event(tool_call(
+      "call",
+      "Edit file",
+      ToolKind::Edit,
+      ToolCallStatus::InProgress,
+      vec![PathBuf::from("/project/src/main.rs")],
+      None,
+    ));
+    conversation.apply_event(request_for(1, "call", "/tmp/pl-scratch/perm-test.txt"));
+    conversation.apply_event(request_for(2, "other", "Write file"));
+
+    let TranscriptItem::Permission(linked) = &conversation.items()[2] else {
+      panic!("expected a permission card");
+    };
+    assert_eq!(linked.title, "Edit src/main.rs");
+    let TranscriptItem::Permission(fallback) = &conversation.items()[3] else {
+      panic!("expected a permission card");
+    };
+    assert_eq!(fallback.title, "Write file");
+
+    assert_eq!(
+      conversation.answer_permission(1, "allow".into()),
+      EventEffect::SelectPermission {
+        request_id: 1,
+        option_id: "allow".into(),
+      }
+    );
+    let TranscriptItem::Permission(linked) = &conversation.items()[2] else {
+      panic!("expected a permission card");
+    };
+    assert_eq!(
+      linked.result_line().as_deref(),
+      Some("Edit src/main.rs: Yes")
+    );
+  }
+
+  #[test]
+  fn cancelled_turn_adds_stopped_and_cancels_running_tool_calls() {
+    let mut conversation = started();
+    conversation.begin_prompt("Work");
+    conversation.apply_event(request(1, "Write file"));
+    conversation.apply_event(tool_call(
+      "running",
+      "Run",
+      ToolKind::Execute,
+      ToolCallStatus::InProgress,
+      Vec::new(),
+      None,
+    ));
+    conversation.apply_event(tool_call(
+      "done",
+      "Read",
+      ToolKind::Read,
+      ToolCallStatus::Completed,
+      Vec::new(),
+      None,
+    ));
+
+    assert_eq!(
+      conversation.apply_event(AcpEvent::TurnEnded {
+        stop_reason: StopReason::Cancelled,
+      }),
+      EventEffect::None
+    );
+    assert_eq!(conversation.status(), SessionStatus::Ready);
+    assert_eq!(
+      conversation.items().last(),
+      Some(&TranscriptItem::Notice("Stopped".into()))
+    );
+    let states = conversation
+      .items()
+      .iter()
+      .filter_map(|item| match item {
+        TranscriptItem::ToolCall(row) => Some((row.id.to_string(), row.state)),
+        _ => None,
+      })
+      .collect::<Vec<_>>();
+    assert_eq!(
+      states,
+      vec![
+        ("running".to_owned(), ToolCallState::Cancelled),
+        ("done".to_owned(), ToolCallState::Done),
+      ]
+    );
+    let TranscriptItem::Permission(card) = &conversation.items()[1] else {
+      panic!("expected a permission card");
+    };
+    assert_eq!(card.outcome, PermissionOutcome::Cancelled);
+  }
+
+  #[test]
+  fn stop_only_requests_cancel_while_working_once() {
+    let mut conversation = started();
+    assert_eq!(conversation.request_stop(), EventEffect::None);
+
+    conversation.begin_prompt("Work");
+    assert_eq!(conversation.request_stop(), EventEffect::CancelTurn);
+    assert_eq!(conversation.request_stop(), EventEffect::None);
+
+    conversation.apply_event(AcpEvent::TurnEnded {
+      stop_reason: StopReason::Cancelled,
+    });
+    assert_eq!(conversation.request_stop(), EventEffect::None);
+
+    conversation.begin_prompt("Again");
+    assert_eq!(conversation.request_stop(), EventEffect::CancelTurn);
   }
 
   #[test]
@@ -683,7 +1389,7 @@ mod tests {
 
   #[test]
   fn not_installed_has_no_restart_action() {
-    let conversation = Conversation::not_installed();
+    let conversation = Conversation::not_installed(PROJECT_ROOT);
     assert_eq!(conversation.status(), SessionStatus::NotInstalled);
     assert_eq!(conversation.status().label(), "OpenCode isn't installed.");
     assert!(!conversation.status().can_restart());

@@ -103,7 +103,7 @@ Write code that is **accessible, performant, type-safe, and maintainable**. Focu
   - Keep body and footer lines at 100 characters or less.
   - The subject explains **what**; the body explains **why**.
   - Mark breaking changes with `!` and a `BREAKING CHANGE:` footer.
-- Scopes: use the package/app name (`app`, `ui`, `docs`, `repo`, `deps`, `ci`, `tools`). Omit the scope for cross-cutting changes.
+- Scopes: use the package/app name (`app`, `ui`, `agents`, `docs`, `repo`, `deps`, `ci`, `tools`). Omit the scope for cross-cutting changes.
 - Examples:
 
   ```text

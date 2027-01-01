@@ -6612,6 +6612,7 @@ dependencies = [
  "plintel-acp",
  "plintel-agents",
  "plintel-ui",
+ "similar 3.3.0",
  "tracing",
  "tracing-subscriber",
 ]

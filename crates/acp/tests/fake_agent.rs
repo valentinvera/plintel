@@ -119,12 +119,14 @@ fn permission(events: &mut EventStream) -> u64 {
     tool_call_id,
     title,
     options,
+    diffs,
   } = event
   else {
     panic!("expected PermissionRequested, got {event:?}");
   };
   assert_eq!(tool_call_id, "tool".into());
   assert_eq!(title, "Write file");
+  assert!(diffs.is_empty());
   assert_eq!(options[1].option_id, "allow".into());
   request_id
 }

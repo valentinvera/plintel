@@ -3,6 +3,9 @@
 //! The view owns the ACP client and transport; this module owns what changed
 //! and what the user should see.
 
+mod permission_diff;
+
+pub use permission_diff::PermissionDiff;
 use std::path::{Path, PathBuf};
 
 use plintel_acp::{
@@ -76,6 +79,7 @@ pub struct PermissionCard {
   pub request_id: u64,
   pub title: String,
   pub options: Vec<PermissionChoice>,
+  pub diffs: Vec<PermissionDiff>,
   pub outcome: PermissionOutcome,
 }
 
@@ -345,6 +349,7 @@ impl Conversation {
     else {
       return EventEffect::None;
     };
+    card.diffs.clear();
     card.outcome = PermissionOutcome::Answered {
       option_name: choice.name,
     };
@@ -359,6 +364,7 @@ impl Conversation {
       if let TranscriptItem::Permission(card) = item
         && card.outcome == PermissionOutcome::Pending
       {
+        card.diffs.clear();
         card.outcome = PermissionOutcome::Cancelled;
       }
     }
@@ -472,7 +478,12 @@ impl Conversation {
         tool_call_id,
         title,
         options,
+        diffs,
       } => {
+        let diffs = diffs
+          .into_iter()
+          .map(|file| PermissionDiff::new(file, &self.project_root))
+          .collect();
         let title = self.tool_call_title(&tool_call_id).unwrap_or(title);
         let options = options
           .into_iter()
@@ -490,6 +501,7 @@ impl Conversation {
           request_id,
           title,
           options,
+          diffs,
           outcome: PermissionOutcome::Pending,
         }));
         EventEffect::None
@@ -580,8 +592,8 @@ mod tests {
   use std::path::{Path, PathBuf};
 
   use plintel_acp::{
-    AcpEvent, PermissionOption, PermissionOptionKind, StopReason, ToolCallId, ToolCallStatus,
-    ToolKind,
+    AcpEvent, FileDiff, PermissionOption, PermissionOptionKind, StopReason, ToolCallId,
+    ToolCallStatus, ToolKind,
   };
 
   use super::{
@@ -604,7 +616,54 @@ mod tests {
       tool_call_id: ToolCallId::new(tool_call_id),
       title: title.into(),
       options: permission_options(),
+      diffs: vec![],
     }
+  }
+
+  #[test]
+  fn permission_prepares_new_files_and_keeps_external_paths_absolute() {
+    use plintel_ui::diff::{DiffContent, DiffLine};
+
+    let mut conversation = Conversation::new(PROJECT_ROOT);
+    conversation.apply_event(AcpEvent::PermissionRequested {
+      request_id: 7,
+      tool_call_id: "edit".into(),
+      title: "Write files".into(),
+      options: permission_options(),
+      diffs: vec![
+        FileDiff {
+          path: "/project/new.txt".into(),
+          old_text: None,
+          new_text: "hello\r\n  world ".into(),
+        },
+        FileDiff {
+          path: "/elsewhere/empty.txt".into(),
+          old_text: Some(String::new()),
+          new_text: "text".into(),
+        },
+      ],
+    });
+    let [TranscriptItem::Permission(card)] = conversation.items() else {
+      panic!("expected a permission card");
+    };
+    let [new, edit] = card.diffs.as_slice() else {
+      panic!("expected both file previews");
+    };
+    assert_eq!(new.path, "new.txt");
+    assert!(new.is_new);
+    assert_eq!(
+      *new.content,
+      DiffContent::Hunks {
+        added: 2,
+        removed: 0,
+        hunks: vec![vec![
+          DiffLine::Added("hello".into()),
+          DiffLine::Added("  world ".into())
+        ]],
+      }
+    );
+    assert_eq!(edit.path, "/elsewhere/empty.txt");
+    assert!(!edit.is_new);
   }
 
   fn request(id: u64, title: &str) -> AcpEvent {
@@ -970,6 +1029,7 @@ mod tests {
               is_reject: false,
             },
           ],
+          diffs: vec![],
           outcome: PermissionOutcome::Pending,
         }),
       ]
@@ -1474,6 +1534,7 @@ mod tests {
       request_id: 7,
       tool_call_id: ToolCallId::new("shell"),
       title: "Run".into(),
+      diffs: vec![],
       options: vec![PermissionOption::new(
         "allow",
         "Allow once",

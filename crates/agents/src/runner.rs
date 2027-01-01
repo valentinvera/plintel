@@ -147,18 +147,17 @@ mod tests {
   }
 
   #[test]
+  fn missing_binary_returns_none() {
+    let dir = TempDir::new("missing");
+    let missing = dir.path().join("does-not-exist");
+    assert_eq!(probe_version(&missing, Duration::from_secs(1)), None);
+  }
+
+  #[cfg(unix)]
+  #[test]
   fn failed_version_command_returns_none() {
     let dir = TempDir::new("failure");
-    let script = dir.path().join("fails");
-    fs::write(&script, b"#!/bin/sh\nexit 1\n").expect("write script");
-    #[cfg(unix)]
-    {
-      use std::os::unix::fs::PermissionsExt;
-
-      let mut permissions = fs::metadata(&script).expect("metadata").permissions();
-      permissions.set_mode(0o755);
-      fs::set_permissions(&script, permissions).expect("set permissions");
-    }
+    let script = write_script(dir.path(), "fails", "#!/bin/sh\nexit 1\n");
     assert_eq!(probe_version(&script, Duration::from_secs(1)), None);
   }
 

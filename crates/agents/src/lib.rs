@@ -251,13 +251,16 @@ fn find_executable(dirs: &[PathBuf], name: &str) -> Option<PathBuf> {
 }
 
 fn find_in_dir(dir: &Path, name: &str) -> Option<PathBuf> {
-  let direct = dir.join(name);
-  if is_executable(&direct) {
-    return Some(direct);
+  #[cfg(not(windows))]
+  {
+    let direct = dir.join(name);
+    if is_executable(&direct) {
+      return Some(direct);
+    }
   }
 
   #[cfg(windows)]
-  for suffix in ["exe", "cmd", "bat"] {
+  for suffix in ["exe", "cmd", "bat", "com"] {
     let candidate = dir.join(format!("{name}.{suffix}"));
     if is_executable(&candidate) {
       return Some(candidate);
@@ -284,7 +287,16 @@ fn is_executable(path: &Path) -> bool {
 
   #[cfg(not(unix))]
   {
-    true
+    const WINDOWS_EXTENSIONS: [&str; 4] = ["exe", "cmd", "bat", "com"];
+
+    path
+      .extension()
+      .and_then(|extension| extension.to_str())
+      .is_some_and(|extension| {
+        WINDOWS_EXTENSIONS
+          .into_iter()
+          .any(|candidate| extension.eq_ignore_ascii_case(candidate))
+      })
   }
 }
 
@@ -321,7 +333,11 @@ mod tests {
   }
 
   fn write_fake_binary(dir: &Path, name: &str) -> PathBuf {
+    #[cfg(windows)]
+    let path = dir.join(format!("{name}.cmd"));
+    #[cfg(not(windows))]
     let path = dir.join(name);
+
     fs::write(&path, b"#!/bin/sh\nexit 0\n").expect("write fake binary");
     #[cfg(unix)]
     {

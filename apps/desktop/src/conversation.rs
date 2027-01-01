@@ -154,6 +154,9 @@ impl ToolCallRow {
 
   /// The row label: verb plus the shell command, a location, or a non-empty title.
   pub fn label(&self, project_root: &Path) -> String {
+    if self.is_code_mode_execute(project_root) {
+      return "Run code".to_owned();
+    }
     let verb = self.verb();
     let target = if self.kind == ToolKind::Execute {
       self
@@ -172,6 +175,12 @@ impl ToolCallRow {
       Some(target) => format!("{verb} {target}"),
       None => verb.to_owned(),
     }
+  }
+
+  fn is_code_mode_execute(&self, project_root: &Path) -> bool {
+    self.kind == ToolKind::Other
+      && self.title.trim().eq_ignore_ascii_case("execute")
+      && self.location_target(project_root).is_none()
   }
 
   fn location_target(&self, project_root: &Path) -> Option<String> {
@@ -1255,6 +1264,63 @@ mod tests {
         "Read src/main.rs".to_owned(),
         "Edit /tmp/pl-scratch/perm-test.txt".to_owned(),
         "Run run tests".to_owned(),
+      ]
+    );
+  }
+
+  #[test]
+  fn code_mode_execute_rows_show_run_code() {
+    let mut conversation = started();
+    conversation.begin_prompt("Inspect");
+
+    conversation.apply_event(tool_call(
+      "execute",
+      "execute",
+      ToolKind::Other,
+      ToolCallStatus::InProgress,
+      Vec::new(),
+      None,
+    ));
+    conversation.apply_event(tool_call(
+      "trimmed",
+      " Execute ",
+      ToolKind::Other,
+      ToolCallStatus::InProgress,
+      Vec::new(),
+      None,
+    ));
+    conversation.apply_event(tool_call(
+      "webfetch",
+      "webfetch",
+      ToolKind::Other,
+      ToolCallStatus::InProgress,
+      Vec::new(),
+      None,
+    ));
+    conversation.apply_event(tool_call(
+      "located",
+      "execute",
+      ToolKind::Other,
+      ToolCallStatus::InProgress,
+      vec![PathBuf::from("/project/src/main.rs")],
+      None,
+    ));
+
+    let labels = conversation
+      .items()
+      .iter()
+      .filter_map(|item| match item {
+        TranscriptItem::ToolCall(row) => Some(row.label(Path::new(PROJECT_ROOT))),
+        _ => None,
+      })
+      .collect::<Vec<_>>();
+    assert_eq!(
+      labels,
+      vec![
+        "Run code".to_owned(),
+        "Run code".to_owned(),
+        "Tool webfetch".to_owned(),
+        "Tool src/main.rs".to_owned(),
       ]
     );
   }

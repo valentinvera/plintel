@@ -51,6 +51,9 @@ lint:
 build:
   cargo build --locked -p plintel-app --features desktop
 
+package-linux:
+  sh packaging/linux/package.sh
+
 # Requires cargo-deny 0.22.3. 0BSD and MPL-2.0 are allowed after the 13/11/2026 review; do not widen the allowlist further without another review.
 audit:
   cargo deny --locked check

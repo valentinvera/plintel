@@ -415,6 +415,60 @@ impl ProjectView {
     }
   }
 
+  fn render_empty_state(&self) -> impl IntoElement {
+    let status = self.conversation.status();
+    let name = self
+      .project
+      .file_name()
+      .unwrap_or(self.project.as_os_str())
+      .to_string_lossy()
+      .into_owned();
+    let content = div()
+      .id("transcript-empty")
+      .role(Role::Group)
+      .aria_label("Empty conversation")
+      .flex()
+      .flex_col()
+      .items_center()
+      .gap_1()
+      .w_full()
+      .max_w(rems(48.))
+      .px_6()
+      .text_center();
+
+    let content = if status == SessionStatus::Starting {
+      content.child(
+        div()
+          .text_sm()
+          .text_color(self.theme.muted_foreground)
+          .child(status.label()),
+      )
+    } else {
+      content
+        .child(
+          div()
+            .text_base()
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(self.theme.foreground)
+            .child(format!("Ask OpenCode about {name}")),
+        )
+        .child(
+          div()
+            .text_sm()
+            .text_color(self.theme.muted_foreground)
+            .child("Enter to send, Shift+Enter for a new line."),
+        )
+    };
+
+    div()
+      .absolute()
+      .inset_0()
+      .flex()
+      .items_center()
+      .justify_center()
+      .child(content)
+  }
+
   fn render_transcript(&self) -> impl IntoElement {
     let items = self
       .conversation
@@ -423,24 +477,36 @@ impl ProjectView {
       .enumerate()
       .map(|(index, item)| self.render_item(index, item))
       .collect::<Vec<_>>();
+    let is_empty = items.is_empty();
 
-    ScrollArea::new("transcript", "Conversation")
-      .handle(self.scroll.clone())
+    div()
+      .relative()
+      .flex()
+      .flex_col()
       .flex_1()
       .min_h_0()
       .child(
-        div().flex().flex_col().items_center().w_full().child(
-          SelectionArea::new("transcript-selection", "Conversation transcript")
-            .flex()
-            .flex_col()
-            .gap_4()
-            .w_full()
-            .max_w(rems(48.))
-            .px_6()
-            .py_6()
-            .children(items),
-        ),
+        ScrollArea::new("transcript", "Conversation")
+          .handle(self.scroll.clone())
+          .flex_1()
+          .min_h_0()
+          .child(
+            div().flex().flex_col().items_center().w_full().child(
+              SelectionArea::new("transcript-selection", "Conversation transcript")
+                .flex()
+                .flex_col()
+                .gap_4()
+                .w_full()
+                .max_w(rems(48.))
+                .px_6()
+                .py_6()
+                .children(items),
+            ),
+          ),
       )
+      .when(is_empty, |transcript| {
+        transcript.child(self.render_empty_state())
+      })
   }
 
   fn render_composer(&self, cx: &mut Context<Self>) -> impl IntoElement {

@@ -1,5 +1,5 @@
 [workspace]
-members = ["apps/desktop", "crates/ui"]
+members = ["apps/desktop", "crates/ui", "crates/agents"]
 resolver = "3"
 
 [workspace.package]
@@ -10,6 +10,7 @@ publish = false
 
 [workspace.dependencies]
 plintel-ui = { path = "crates/ui" }
+plintel-agents = { path = "crates/agents" }
 gpui-kit = "=1.1.0"
 ruxtui = "=0.4.1"
 gpuicn = "=0.18.3"

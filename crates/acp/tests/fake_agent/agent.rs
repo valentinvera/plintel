@@ -127,6 +127,10 @@ pub fn run() {
       send(json!({"id":id,"result":{"stopReason":"cancelled"}}));
     }
     "drop" => check_cancellations(false),
+    "env" => chunk(
+      "agent_message_chunk",
+      &env::var("PLINTEL_TEST_ENV").unwrap_or_default(),
+    ),
     "auth" => send(json!({"id":id,"error":{"code":-32000,"message":"Log in first"}})),
     "exit" => {
       chunk("agent_message_chunk", "partial");
@@ -140,7 +144,10 @@ pub fn run() {
     }
     _ => panic!("unexpected test prompt"),
   }
-  if matches!(content["text"].as_str(), Some("full" | "permission")) {
+  if matches!(
+    content["text"].as_str(),
+    Some("full" | "permission" | "env")
+  ) {
     send(json!({"id":id,"result":{"stopReason":"end_turn"}}));
   }
   // Wait for the SDK to close stdin. A dropped prompt can also send $/cancel_request.

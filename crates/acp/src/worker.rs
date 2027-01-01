@@ -38,7 +38,11 @@ pub(super) async fn run(
   events: UnboundedSender<AcpEvent>,
   started: Sender<()>,
 ) {
-  let agent = AcpAgent::new(AcpAgentConfig::new(config.program).args(config.args));
+  let agent = AcpAgent::new(
+    AcpAgentConfig::new(config.program)
+      .args(config.args)
+      .envs(config.env),
+  );
   let session = Session {
     events,
     id: OnceLock::new(),

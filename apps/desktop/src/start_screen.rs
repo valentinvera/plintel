@@ -12,12 +12,22 @@ use plintel_ui::components::scroll_area::ScrollArea;
 use plintel_ui::components::tooltip::Tooltip;
 use plintel_ui::theme::{ThemeMode, ThemeTokens};
 
+pub(super) enum StartScreenEvent {
+  OpenProject {
+    path: PathBuf,
+    opencode: Option<PathBuf>,
+  },
+}
+
+impl EventEmitter<StartScreenEvent> for StartScreen {}
+
 pub(super) struct StartScreen {
   theme: ThemeTokens,
   home: Option<PathBuf>,
   agents: Option<Vec<(AgentKind, Detection)>>,
   recent: Option<io::Result<RecentProjects>>,
   current: Option<PathBuf>,
+  pending_open: Option<PathBuf>,
   picking: bool,
   project_error: Option<&'static str>,
   pending_save: Option<Task<()>>,
@@ -31,6 +41,9 @@ impl StartScreen {
       let agents = scan.await;
       let _ = view.update(cx, |this, cx| {
         this.agents = Some(agents);
+        if let Some(path) = this.pending_open.take() {
+          this.open_project(path, cx);
+        }
         cx.notify();
       });
     })
@@ -64,6 +77,7 @@ impl StartScreen {
       agents: None,
       recent: None,
       current: None,
+      pending_open: None,
       picking: false,
       project_error: None,
       pending_save: None,
@@ -103,32 +117,58 @@ impl StartScreen {
   fn select_project(&mut self, path: PathBuf, cx: &mut Context<Self>) {
     self.current = Some(path.clone());
     self.project_error = None;
-    cx.notify();
 
     // Never overwrite a history file that we couldn't read.
-    let Some(Ok(recent)) = &mut self.recent else {
-      return;
-    };
-    if recent.add(path).is_err() {
-      self.project_error = Some("This folder’s path can’t be saved in recent projects.");
-      return;
+    if let Some(Ok(recent)) = &mut self.recent {
+      if recent.add(path.clone()).is_err() {
+        self.project_error = Some("This folder’s path can’t be saved in recent projects.");
+        self.pending_open = None;
+        cx.notify();
+        return;
+      }
+
+      // Await the previous write before starting another, even for rapid selections.
+      let snapshot = recent.clone();
+      let previous = self.pending_save.take();
+      self.pending_save = Some(cx.spawn(async move |view, cx| {
+        if let Some(save) = previous {
+          save.await;
+        }
+        let result = cx.background_spawn(async move { snapshot.save() }).await;
+        let _ = view.update(cx, |this, cx| {
+          if this.save_failed != result.is_err() {
+            this.save_failed = result.is_err();
+            cx.notify();
+          }
+        });
+      }));
     }
 
-    // Await the previous write before starting another, even for rapid selections.
-    let snapshot = recent.clone();
-    let previous = self.pending_save.take();
-    self.pending_save = Some(cx.spawn(async move |view, cx| {
-      if let Some(save) = previous {
-        save.await;
+    self.open_project(path, cx);
+  }
+
+  fn open_project(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+    if self.agents.is_some() {
+      let opencode = self.opencode_path();
+      self.pending_open = None;
+      cx.emit(StartScreenEvent::OpenProject { path, opencode });
+    } else {
+      self.pending_open = Some(path);
+    }
+    cx.notify();
+  }
+
+  fn opencode_path(&self) -> Option<PathBuf> {
+    let agents = self.agents.as_ref()?;
+    agents.iter().find_map(|(kind, detection)| {
+      if *kind != AgentKind::OpenCode || !is_ready(detection) {
+        return None;
       }
-      let result = cx.background_spawn(async move { snapshot.save() }).await;
-      let _ = view.update(cx, |this, cx| {
-        if this.save_failed != result.is_err() {
-          this.save_failed = result.is_err();
-          cx.notify();
-        }
-      });
-    }));
+      match detection {
+        Detection::Installed { path, .. } => Some(path.clone()),
+        Detection::Missing => None,
+      }
+    })
   }
 
   fn card(&self) -> Div {
@@ -221,19 +261,6 @@ impl StartScreen {
     let mut section = self
       .card()
       .child(heading("projects", "Projects"))
-      .when_some(self.current.as_deref(), |section, path| {
-        section.child(
-          div()
-            .id("current-project")
-            .role(Role::Status)
-            .aria_label(format!("Current project, {}", path.display()))
-            .flex()
-            .flex_col()
-            .gap_1()
-            .child(self.detail("Current project"))
-            .child(self.project_label(path, "current-project-path")),
-        )
-      })
       .when(self.save_failed, |section| {
         section.child(self.error("save-error", "Couldn’t save recent projects."))
       })

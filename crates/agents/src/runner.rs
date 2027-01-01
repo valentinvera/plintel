@@ -1,9 +1,11 @@
-use std::io::Read;
+use std::io::{self, Read};
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
+
+use crate::AgentKind;
 
 /// Runs the version probe for a detected agent binary.
 ///
@@ -32,7 +34,8 @@ impl CommandRunner for SystemCommandRunner {
   }
 }
 
-pub(crate) fn probe_version(binary: &Path, timeout: Duration) -> Option<String> {
+/// Run a blocking `--version` probe and return the first non-empty line on success.
+pub fn probe_version(binary: &Path, timeout: Duration) -> Option<String> {
   let mut child = Command::new(binary)
     .arg("--version")
     .stdin(Stdio::null())
@@ -56,32 +59,66 @@ pub(crate) fn probe_version(binary: &Path, timeout: Duration) -> Option<String> 
   });
 
   let deadline = Instant::now() + timeout;
-  let status = loop {
-    match child.try_wait() {
-      Ok(Some(status)) => break Some(status),
-      Ok(None) => {
-        if Instant::now() >= deadline {
-          let _ = child.kill();
-          let _ = child.wait();
-          break None;
-        }
-        thread::sleep(Duration::from_millis(10));
-      }
-      Err(_) => {
-        let _ = child.kill();
-        let _ = child.wait();
-        break None;
-      }
-    }
-  };
-
-  let status = status?;
+  let status = wait_until(&mut child, deadline).ok()??;
   if !status.success() {
     return None;
   }
   let remaining = deadline.saturating_duration_since(Instant::now());
   let output = receiver.recv_timeout(remaining).ok()?;
   parse_version(&output)
+}
+
+// A timeout returns None. Always reap the child, including on polling errors.
+fn wait_until(child: &mut Child, deadline: Instant) -> io::Result<Option<ExitStatus>> {
+  let result = loop {
+    match child.try_wait() {
+      Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
+      Ok(Some(status)) => return Ok(Some(status)),
+      result => break result,
+    }
+  };
+  let _ = child.kill();
+  let _ = child.wait();
+  result
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum InstallError {
+  NoAdapter,
+  Failed,
+  TimedOut,
+}
+
+/// Install the agent's ACP adapter globally with Bun. Blocks for up to five minutes.
+pub fn install_adapter(bun: &Path, kind: AgentKind) -> Result<(), InstallError> {
+  install_with_timeout(bun, kind, Duration::from_secs(300))
+}
+
+fn install_with_timeout(
+  bun: &Path,
+  kind: AgentKind,
+  timeout: Duration,
+) -> Result<(), InstallError> {
+  let adapter = kind.adapter().ok_or(InstallError::NoAdapter)?;
+  // Drain both streams together without retaining output or blocking on a full pipe.
+  let (mut reader, writer) = io::pipe().map_err(|_| InstallError::Failed)?;
+  let stderr = writer.try_clone().map_err(|_| InstallError::Failed)?;
+  thread::Builder::new()
+    .spawn(move || io::copy(&mut reader, &mut io::sink()))
+    .map_err(|_| InstallError::Failed)?;
+
+  let mut child = Command::new(bun)
+    .args(["add", "-g", adapter.package])
+    .stdin(Stdio::null())
+    .stdout(writer)
+    .stderr(stderr)
+    .spawn()
+    .map_err(|_| InstallError::Failed)?;
+  match wait_until(&mut child, Instant::now() + timeout) {
+    Ok(Some(status)) if status.success() => Ok(()),
+    Ok(None) => Err(InstallError::TimedOut),
+    _ => Err(InstallError::Failed),
+  }
 }
 
 fn parse_version(output: &str) -> Option<String> {
@@ -174,5 +211,72 @@ mod tests {
       "timeout took {:?}",
       started.elapsed()
     );
+  }
+
+  #[cfg(unix)]
+  #[test]
+  fn installs_only_the_requested_global_package() {
+    let dir = TempDir::new("install");
+    let bun = write_script(
+      dir.path(),
+      "bun",
+      r#"#!/bin/sh
+test "$#" = 3 && test "$1" = add && test "$2" = -g || exit 1
+printf '%s' "$3" > "$0.package"
+"#,
+    );
+    for (kind, package) in [
+      (AgentKind::Codex, "@agentclientprotocol/codex-acp"),
+      (
+        AgentKind::ClaudeCode,
+        "@agentclientprotocol/claude-agent-acp",
+      ),
+    ] {
+      install_adapter(&bun, kind).unwrap();
+      assert_eq!(
+        fs::read_to_string(bun.with_extension("package")).unwrap(),
+        package
+      );
+    }
+  }
+
+  #[cfg(unix)]
+  #[test]
+  fn opencode_rejected_without_running_bun() {
+    let dir = TempDir::new("no-adapter");
+    let bun = write_script(dir.path(), "bun", "#!/bin/sh\ntouch \"$0.ran\"\n");
+    assert_eq!(
+      install_adapter(&bun, AgentKind::OpenCode),
+      Err(InstallError::NoAdapter)
+    );
+    assert!(!bun.with_extension("ran").exists());
+  }
+
+  #[cfg(unix)]
+  #[test]
+  fn reports_failed_install() {
+    let dir = TempDir::new("install-failure");
+    let bun = write_script(
+      dir.path(),
+      "bun",
+      "#!/bin/sh\necho out\necho err >&2\nexit 1\n",
+    );
+    assert_eq!(
+      install_adapter(&bun, AgentKind::Codex),
+      Err(InstallError::Failed)
+    );
+  }
+
+  #[cfg(unix)]
+  #[test]
+  fn reports_install_timeout() {
+    let dir = TempDir::new("install-timeout");
+    let bun = write_script(dir.path(), "bun", "#!/bin/sh\nexec sleep 5\n");
+    let started = Instant::now();
+    assert_eq!(
+      install_with_timeout(&bun, AgentKind::ClaudeCode, Duration::from_millis(100)),
+      Err(InstallError::TimedOut)
+    );
+    assert!(started.elapsed() < Duration::from_secs(2));
   }
 }

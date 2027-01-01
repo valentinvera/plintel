@@ -1,5 +1,6 @@
 //! The project conversation view: header, transcript and composer.
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 
 use futures::StreamExt;
@@ -10,7 +11,7 @@ use plintel_acp::{AcpClient, AcpConfig, AcpEvent, PermissionAnswer, PermissionOp
 use plintel_app::conversation::{
   Conversation, EventEffect, PermissionCard, SessionStatus, ToolCallState, TranscriptItem,
 };
-use plintel_ui::components::button::{Button, ButtonVariant};
+use plintel_ui::components::button::{Button, ButtonSize, ButtonVariant};
 use plintel_ui::components::markdown::Markdown;
 use plintel_ui::components::scroll_area::ScrollArea;
 use plintel_ui::components::selection::{SelectableText, SelectionArea};
@@ -36,6 +37,7 @@ pub(super) struct ProjectView {
   composer: Entity<TextareaState>,
   composer_focused: bool,
   scroll: ScrollHandle,
+  expanded_thoughts: HashSet<usize>,
   _subscriptions: Vec<Subscription>,
 }
 
@@ -90,6 +92,7 @@ impl ProjectView {
       composer,
       composer_focused: false,
       scroll: ScrollHandle::new(),
+      expanded_thoughts: HashSet::new(),
       _subscriptions: subscriptions,
     };
     if has_opencode {
@@ -457,6 +460,74 @@ impl ProjectView {
       .into_any_element()
   }
 
+  fn render_thought(
+    &self,
+    index: usize,
+    text: &str,
+    streaming: bool,
+    cx: &mut Context<Self>,
+  ) -> AnyElement {
+    let expanded = self.expanded_thoughts.contains(&index);
+    let header_text = if streaming { "Thinking…" } else { "Thought" };
+    let aria_label = if expanded {
+      "Hide thinking"
+    } else {
+      "Show thinking"
+    };
+    let chevron = if expanded { "⌄" } else { "›" };
+
+    let header = Button::new(("thought-toggle", index))
+      .variant(ButtonVariant::Ghost)
+      .size(ButtonSize::Xs)
+      .aria_label(aria_label)
+      .h_auto()
+      .px_1()
+      .py_0p5()
+      .justify_start()
+      .font_weight(FontWeight::NORMAL)
+      .text_color(self.theme.muted_foreground)
+      .on_click(cx.listener(move |this, _, _, cx| {
+        if !this.expanded_thoughts.remove(&index) {
+          this.expanded_thoughts.insert(index);
+        }
+        cx.notify();
+      }))
+      .child(
+        div()
+          .flex()
+          .items_center()
+          .gap_1()
+          .text_sm()
+          .child(div().flex_shrink_0().child(chevron))
+          .child(div().truncate().child(header_text)),
+      );
+
+    div()
+      .w_full()
+      .min_w_0()
+      .flex()
+      .flex_col()
+      .child(header)
+      .when(expanded, |block| {
+        block.child(
+          div()
+            .w_full()
+            .min_w_0()
+            .border_l_1()
+            .border_color(self.theme.border)
+            .pl_3()
+            .pt_1()
+            .text_color(self.theme.muted_foreground)
+            .text_sm()
+            .child(SelectableText::new(
+              ("thought-body", index),
+              text.to_owned(),
+            )),
+        )
+      })
+      .into_any_element()
+  }
+
   fn render_item(&self, index: usize, item: &TranscriptItem, cx: &mut Context<Self>) -> AnyElement {
     match item {
       TranscriptItem::User(text) => div()
@@ -482,6 +553,9 @@ impl ProjectView {
         .min_w_0()
         .child(Markdown::new(("transcript-item", index), text.clone()))
         .into_any_element(),
+      TranscriptItem::Thought { text, streaming } => {
+        self.render_thought(index, text, *streaming, cx)
+      }
       TranscriptItem::Notice(text) => div()
         .w_full()
         .min_w_0()

@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Plintel
+Comment=Desktop environment for coding agents
+Exec=plintel
+Terminal=false
+Categories=Development;

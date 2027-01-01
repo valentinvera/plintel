@@ -217,6 +217,8 @@ pub enum TranscriptItem {
   User(String),
   /// Plain text streamed by the agent.
   Agent(String),
+  /// Reasoning streamed by the agent, with its live streaming state.
+  Thought { text: String, streaming: bool },
   /// A muted informational notice.
   Notice(String),
   /// An error message.
@@ -282,6 +284,7 @@ impl Conversation {
 
   /// Records a user prompt immediately and marks the turn as running.
   pub fn begin_prompt(&mut self, text: impl Into<String>) {
+    self.end_streaming_thought();
     self.items.push(TranscriptItem::User(text.into()));
     self.stop_requested = false;
     self.status = SessionStatus::Working;
@@ -300,6 +303,7 @@ impl Conversation {
   /// Keeps the transcript and starts a fresh session below a divider.
   pub fn restart(&mut self) {
     self.cancel_pending_permissions();
+    self.end_streaming_thought();
     self
       .items
       .push(TranscriptItem::Divider("New session".into()));
@@ -351,6 +355,12 @@ impl Conversation {
     }
   }
 
+  fn end_streaming_thought(&mut self) {
+    if let Some(TranscriptItem::Thought { streaming, .. }) = self.items.last_mut() {
+      *streaming = false;
+    }
+  }
+
   fn cancel_running_tool_calls(&mut self) {
     for item in &mut self.items {
       if let TranscriptItem::ToolCall(row) = item
@@ -378,7 +388,11 @@ impl Conversation {
   /// Applies one agent event to the transcript and status.
   pub fn apply_event(&mut self, event: AcpEvent) -> EventEffect {
     match event {
-      AcpEvent::Initialized { .. } | AcpEvent::AgentThoughtChunk(_) => EventEffect::None,
+      AcpEvent::Initialized { .. } => EventEffect::None,
+      AcpEvent::AgentThoughtChunk(text) => {
+        self.append_thought(&text);
+        EventEffect::None
+      }
       AcpEvent::SessionStarted { .. } => {
         if self.status == SessionStatus::Starting {
           self.status = SessionStatus::Ready;
@@ -405,6 +419,7 @@ impl Conversation {
           row.state = state;
           row.command = command;
         } else {
+          self.end_streaming_thought();
           self.items.push(TranscriptItem::ToolCall(ToolCallRow {
             id,
             title,
@@ -461,6 +476,7 @@ impl Conversation {
             ),
           })
           .collect();
+        self.end_streaming_thought();
         self.items.push(TranscriptItem::Permission(PermissionCard {
           request_id,
           title,
@@ -471,6 +487,7 @@ impl Conversation {
       }
       AcpEvent::TurnEnded { stop_reason } => {
         self.cancel_pending_permissions();
+        self.end_streaming_thought();
         if stop_reason == StopReason::Cancelled {
           self.items.push(TranscriptItem::Notice("Stopped".into()));
           self.cancel_running_tool_calls();
@@ -481,12 +498,14 @@ impl Conversation {
       }
       AcpEvent::AuthRequired { .. } => {
         self.cancel_pending_permissions();
+        self.end_streaming_thought();
         self.status = SessionStatus::AuthRequired;
         self.stop_requested = false;
         EventEffect::None
       }
       AcpEvent::Error(message) => {
         self.cancel_pending_permissions();
+        self.end_streaming_thought();
         self.items.push(TranscriptItem::Error(message));
         if self.status == SessionStatus::Working {
           self.status = SessionStatus::Ready;
@@ -496,6 +515,7 @@ impl Conversation {
       }
       AcpEvent::Exited => {
         self.cancel_pending_permissions();
+        self.end_streaming_thought();
         // The worker emits `Exited` after reporting `AuthRequired`; the sign-in
         // state, not a stopped process, is what the user must act on.
         if !matches!(
@@ -515,7 +535,34 @@ impl Conversation {
       message.push_str(text);
       return;
     }
+    self.end_streaming_thought();
     self.items.push(TranscriptItem::Agent(text.to_owned()));
+  }
+
+  fn append_thought(&mut self, text: &str) {
+    let whitespace_only = text.trim().is_empty();
+    if let Some(TranscriptItem::Thought {
+      text: thought,
+      streaming,
+    }) = self.items.last_mut()
+    {
+      if whitespace_only {
+        if *streaming {
+          thought.push_str(text);
+        }
+        return;
+      }
+      thought.push_str(text);
+      *streaming = true;
+      return;
+    }
+    if whitespace_only {
+      return;
+    }
+    self.items.push(TranscriptItem::Thought {
+      text: text.to_owned(),
+      streaming: true,
+    });
   }
 }
 
@@ -622,6 +669,161 @@ mod tests {
         TranscriptItem::User("Hello".into()),
         TranscriptItem::Agent("Hello".into()),
       ]
+    );
+  }
+
+  #[test]
+  fn thought_chunks_merge_into_one_thought() {
+    let mut conversation = started();
+    conversation.begin_prompt("Question");
+    conversation.apply_event(AcpEvent::AgentThoughtChunk("Let me ".into()));
+    conversation.apply_event(AcpEvent::AgentThoughtChunk("think.".into()));
+
+    assert_eq!(
+      conversation.items(),
+      &[
+        TranscriptItem::User("Question".into()),
+        TranscriptItem::Thought {
+          text: "Let me think.".into(),
+          streaming: true,
+        },
+      ]
+    );
+  }
+
+  #[test]
+  fn agent_text_after_a_thought_starts_a_new_item_and_ends_streaming() {
+    let mut conversation = started();
+    conversation.apply_event(AcpEvent::AgentThoughtChunk("Reasoning.".into()));
+    conversation.apply_event(AcpEvent::AgentMessageChunk("Answer.".into()));
+
+    assert_eq!(
+      conversation.items(),
+      &[
+        TranscriptItem::Thought {
+          text: "Reasoning.".into(),
+          streaming: false,
+        },
+        TranscriptItem::Agent("Answer.".into()),
+      ]
+    );
+  }
+
+  #[test]
+  fn tool_call_after_a_thought_starts_a_new_item_and_ends_streaming() {
+    let mut conversation = started();
+    conversation.apply_event(AcpEvent::AgentThoughtChunk("Inspect first.".into()));
+    conversation.apply_event(tool_call(
+      "call",
+      "Read file",
+      ToolKind::Read,
+      ToolCallStatus::InProgress,
+      vec![PathBuf::from("/project/src/main.rs")],
+      None,
+    ));
+
+    assert_eq!(conversation.items().len(), 2);
+    assert_eq!(
+      conversation.items()[0],
+      TranscriptItem::Thought {
+        text: "Inspect first.".into(),
+        streaming: false,
+      }
+    );
+    assert!(matches!(
+      &conversation.items()[1],
+      TranscriptItem::ToolCall(_)
+    ));
+  }
+
+  #[test]
+  fn thought_text_thought_produces_three_items_in_order() {
+    let mut conversation = started();
+    conversation.apply_event(AcpEvent::AgentThoughtChunk("First".into()));
+    conversation.apply_event(AcpEvent::AgentMessageChunk("Middle".into()));
+    conversation.apply_event(AcpEvent::AgentThoughtChunk("Last".into()));
+
+    assert_eq!(
+      conversation.items(),
+      &[
+        TranscriptItem::Thought {
+          text: "First".into(),
+          streaming: false,
+        },
+        TranscriptItem::Agent("Middle".into()),
+        TranscriptItem::Thought {
+          text: "Last".into(),
+          streaming: true,
+        },
+      ]
+    );
+  }
+
+  #[test]
+  fn any_turn_end_ends_thought_streaming() {
+    for stop_reason in [
+      StopReason::EndTurn,
+      StopReason::MaxTokens,
+      StopReason::MaxTurnRequests,
+      StopReason::Refusal,
+      StopReason::Cancelled,
+    ] {
+      let mut conversation = started();
+      conversation.begin_prompt("Work");
+      conversation.apply_event(AcpEvent::AgentThoughtChunk("Thinking".into()));
+      conversation.apply_event(AcpEvent::TurnEnded { stop_reason });
+
+      assert_eq!(
+        conversation.items()[1],
+        TranscriptItem::Thought {
+          text: "Thinking".into(),
+          streaming: false,
+        }
+      );
+    }
+  }
+
+  #[test]
+  fn exit_ends_thought_streaming() {
+    let mut conversation = started();
+    conversation.begin_prompt("Work");
+    conversation.apply_event(AcpEvent::AgentThoughtChunk("Thinking".into()));
+    conversation.apply_event(AcpEvent::Exited);
+
+    assert_eq!(
+      conversation.items()[1],
+      TranscriptItem::Thought {
+        text: "Thinking".into(),
+        streaming: false,
+      }
+    );
+  }
+
+  #[test]
+  fn restart_ends_thought_streaming() {
+    let mut conversation = started();
+    conversation.begin_prompt("Work");
+    conversation.apply_event(AcpEvent::AgentThoughtChunk("Thinking".into()));
+    conversation.restart();
+
+    assert_eq!(
+      conversation.items()[1],
+      TranscriptItem::Thought {
+        text: "Thinking".into(),
+        streaming: false,
+      }
+    );
+  }
+
+  #[test]
+  fn whitespace_only_thought_chunk_creates_nothing() {
+    let mut conversation = started();
+    conversation.begin_prompt("Hello");
+    conversation.apply_event(AcpEvent::AgentThoughtChunk(" \n\t ".into()));
+
+    assert_eq!(
+      conversation.items(),
+      &[TranscriptItem::User("Hello".into())]
     );
   }
 
@@ -936,7 +1138,7 @@ mod tests {
         agent_version: None,
         auth_methods: Vec::new(),
       },
-      AcpEvent::AgentThoughtChunk("thinking".into()),
+      AcpEvent::AgentThoughtChunk("   ".into()),
       tool_call_update(
         "unknown",
         Some("title"),

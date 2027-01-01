@@ -1,4 +1,4 @@
-//! A single ACP v1 session over a child process's stdin and stdout.
+//! ACP v1 sessions over a single child process's stdin and stdout.
 //!
 //! Start the client off the UI thread, then consume [`EventStream`] asynchronously.
 //! Commands only enqueue work. The stream ends after [`AcpEvent::Exited`].
@@ -21,7 +21,7 @@ pub struct AcpConfig {
   /// Extra environment variables set on the agent process, on top of the
   /// inherited environment. Values are never logged.
   pub env: Vec<(String, String)>,
-  /// Absolute workspace directory supplied to `session/new`.
+  /// Absolute workspace directory for session requests.
   pub cwd: PathBuf,
 }
 
@@ -41,20 +41,38 @@ pub struct FileDiff {
   pub new_text: String,
 }
 
+/// Metadata from the agent's first page of project sessions.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionSummary {
+  pub id: SessionId,
+  pub title: Option<String>,
+  pub updated_at: Option<String>,
+}
+
 /// The ordered events for the lifetime of a single client.
 pub type EventStream = mpsc::UnboundedReceiver<AcpEvent>;
 
 /// Updates from one agent. Content and permission details may be sensitive.
 #[derive(Debug, PartialEq, Eq)]
 pub enum AcpEvent {
+  /// The agent is ready to accept prompts or load a saved session.
   Initialized {
     agent_name: Option<String>,
     agent_version: Option<String>,
     auth_methods: Vec<AuthMethod>,
   },
+  /// The first prompt created a session and its turn is still running.
   SessionStarted {
     session_id: SessionId,
   },
+  /// The client cleared the current session without creating another.
+  SessionCleared,
+  SessionsListed(Vec<SessionSummary>),
+  /// All replay updates precede this event.
+  SessionLoaded {
+    session_id: SessionId,
+  },
+  UserMessageChunk(String),
   AgentMessageChunk(String),
   AgentThoughtChunk(String),
   ToolCall {
@@ -88,6 +106,8 @@ pub enum AcpEvent {
   AuthRequired {
     message: String,
   },
+  /// A background refresh failed without interrupting the active session.
+  SessionListFailed,
   Error(String),
   Exited,
 }
@@ -122,6 +142,9 @@ impl std::error::Error for AcpError {
 }
 
 enum Command {
+  ListSessions,
+  LoadSession(SessionId),
+  NewSession,
   Prompt(String),
   Cancel,
   Respond(u64, PermissionAnswer),
@@ -150,7 +173,22 @@ impl AcpClient {
     Ok((Self { commands }, stream))
   }
 
-  /// Enqueue a text prompt, even while the session is opening. A second prompt
+  /// Refresh the first page for the configured directory when supported.
+  pub fn list_sessions(&self) -> Result<(), AcpError> {
+    self.send(Command::ListSessions)
+  }
+
+  /// Replay a saved session and direct subsequent prompts to it.
+  pub fn load_session(&self, session_id: SessionId) -> Result<(), AcpError> {
+    self.send(Command::LoadSession(session_id))
+  }
+
+  /// Clear the current session. The next prompt creates a fresh one.
+  pub fn new_session(&self) -> Result<(), AcpError> {
+    self.send(Command::NewSession)
+  }
+
+  /// Enqueue a text prompt, even during initialization or replay. A second prompt
   /// before the turn finishes produces an [`AcpEvent::Error`].
   pub fn prompt(&self, text: impl Into<String>) -> Result<(), AcpError> {
     self.send(Command::Prompt(text.into()))

@@ -1,7 +1,7 @@
 use std::{
-  path::PathBuf,
+  path::{Path, PathBuf},
   pin::pin,
-  sync::{Mutex, MutexGuard, OnceLock, mpsc::Sender},
+  sync::{Mutex, MutexGuard, mpsc::Sender},
 };
 
 use acp::{
@@ -10,9 +10,9 @@ use acp::{
   v1::{
     ConnectionTo,
     schema::{
-      CancelNotification, ContentBlock, ContentChunk, InitializeRequest, NewSessionRequest,
-      PromptRequest, PromptResponse, RequestPermissionRequest, SessionNotification, SessionUpdate,
-      TextContent,
+      AgentCapabilities, CancelNotification, ContentBlock, ContentChunk, InitializeRequest,
+      ListSessionsRequest, LoadSessionRequest, NewSessionRequest, PromptRequest, PromptResponse,
+      RequestPermissionRequest, SessionNotification, SessionUpdate, TextContent,
     },
   },
 };
@@ -25,13 +25,13 @@ use futures::{
 };
 
 use crate::{
-  AcpConfig, AcpEvent, Command, SessionId,
+  AcpConfig, AcpEvent, Command, SessionId, SessionSummary,
   permissions::{Permissions, file_diffs},
 };
 
 struct Session {
   events: UnboundedSender<AcpEvent>,
-  id: OnceLock<SessionId>,
+  id: Mutex<Option<SessionId>>,
   permissions: Mutex<Permissions>,
 }
 
@@ -48,7 +48,7 @@ pub(super) async fn run(
   );
   let session = Session {
     events,
-    id: OnceLock::new(),
+    id: Mutex::default(),
     permissions: Mutex::default(),
   };
 
@@ -56,7 +56,7 @@ pub(super) async fn run(
     .v1()
     .on_receive_notification(
       async |notification: SessionNotification, _| {
-        if session.id.get() == Some(&notification.session_id)
+        if session.id().as_ref() == Some(&notification.session_id)
           && let Some(event) = update_event(notification.update)
         {
           session.emit(event);
@@ -92,6 +92,10 @@ pub(super) async fn run(
 impl Session {
   // Both callbacks and the foreground run on this worker. Never hold the
   // guard across an await or wait for caller input in the dispatch loop.
+  fn id(&self) -> MutexGuard<'_, Option<SessionId>> {
+    self.id.lock().unwrap_or_else(|e| e.into_inner())
+  }
+
   fn permissions(&self) -> MutexGuard<'_, Permissions> {
     self.permissions.lock().unwrap_or_else(|e| e.into_inner())
   }
@@ -115,7 +119,7 @@ impl Session {
     }
   }
 
-  async fn open(&self, connection: &ConnectionTo<Agent>, cwd: PathBuf) -> acp::Result<SessionId> {
+  async fn initialize(&self, connection: &ConnectionTo<Agent>) -> acp::Result<AgentCapabilities> {
     // V1 defaults to no client-side file access or terminal support.
     let init = connection
       .send_request(InitializeRequest::new(ProtocolVersion::V1))
@@ -134,11 +138,71 @@ impl Session {
       agent_version,
       auth_methods: init.auth_methods,
     });
-    let session = connection
-      .send_request(NewSessionRequest::new(cwd))
-      .block_task()
-      .await?;
-    Ok(session.session_id)
+    Ok(init.agent_capabilities)
+  }
+
+  async fn list(&self, connection: &ConnectionTo<Agent>, cwd: &Path) {
+    let request = ListSessionsRequest::new().cwd(cwd.to_owned());
+    match connection.send_request(request).block_task().await {
+      Ok(page) => {
+        let summaries = page
+          .sessions
+          .into_iter()
+          .map(|session| SessionSummary {
+            id: session.session_id,
+            title: session.title,
+            updated_at: session.updated_at,
+          })
+          .collect();
+        self.emit(AcpEvent::SessionsListed(summaries));
+      }
+      // A refresh can overlap a prompt or replay. A turn error would end it.
+      Err(_) => self.emit(AcpEvent::SessionListFailed),
+    }
+  }
+
+  async fn load(
+    &self,
+    connection: &ConnectionTo<Agent>,
+    cwd: &Path,
+    session_id: SessionId,
+  ) -> acp::Result<()> {
+    // The agent replays updates before replying to session/load.
+    let previous = self.id().replace(session_id.clone());
+    let request = LoadSessionRequest::new(session_id.clone(), cwd);
+    if let Err(error) = connection.send_request(request).block_task().await {
+      *self.id() = previous;
+      return Err(error);
+    }
+    self.emit(AcpEvent::SessionLoaded { session_id });
+    Ok(())
+  }
+
+  async fn prompt(
+    &self,
+    connection: &ConnectionTo<Agent>,
+    cwd: &Path,
+    text: String,
+  ) -> acp::Result<PromptResponse> {
+    let current = self.id().clone();
+    let id = if let Some(id) = current {
+      id
+    } else {
+      let session = connection
+        .send_request(NewSessionRequest::new(cwd))
+        .block_task()
+        .await?;
+      let session_id = session.session_id;
+      *self.id() = Some(session_id.clone());
+      self.emit(AcpEvent::SessionStarted {
+        session_id: session_id.clone(),
+      });
+      session_id
+    };
+
+    self.permissions().begin_turn(id.clone());
+    let request = PromptRequest::new(id, vec![ContentBlock::Text(TextContent::new(text))]);
+    connection.send_request(request).block_task().await
   }
 
   async fn drive(
@@ -147,16 +211,26 @@ impl Session {
     cwd: PathBuf,
     mut commands: UnboundedReceiver<Command>,
   ) -> acp::Result<()> {
-    let mut opening = pin!(self.open(&connection, cwd).fuse());
+    let mut initializing = pin!(self.initialize(&connection).fuse());
+    let mut loading = pin!(Fuse::terminated());
+    let mut listing = pin!(Fuse::terminated());
+    let mut capabilities = AgentCapabilities::default();
     let mut turn = pin!(Fuse::terminated());
     let mut queued = None;
     loop {
       select_biased! {
-        result = opening => {
-          let session_id = result?;
-          self.emit(AcpEvent::SessionStarted { session_id: session_id.clone() });
-          let _ = self.id.set(session_id);
+        result = initializing => {
+          capabilities = result?;
+          if capabilities.session_capabilities.list.is_some() {
+            listing.set(self.list(&connection, &cwd).fuse());
+          }
         },
+        result = loading => {
+          if let Err(error) = result {
+            self.report(error);
+          }
+        },
+        () = listing => {},
         result = turn => {
           self.permissions().cancel_all()?;
           match result {
@@ -168,6 +242,27 @@ impl Session {
         _ = connection.incoming_closed().fuse() => return Ok(()),
         command = commands.next() => match command {
           None => return self.permissions().cancel_all(),
+          Some(Command::ListSessions) => {
+            if capabilities.session_capabilities.list.is_some() {
+              listing.set(self.list(&connection, &cwd).fuse());
+            }
+          }
+          Some(command @ (Command::NewSession | Command::LoadSession(_))) => {
+            if !initializing.is_terminated() || !loading.is_terminated() || !turn.is_terminated() {
+              self.emit(AcpEvent::Error("The agent is busy".into()));
+              continue;
+            }
+            if let Command::LoadSession(id) = command {
+              if !capabilities.load_session {
+                self.emit(AcpEvent::Error("The agent doesn't support loading sessions".into()));
+                continue;
+              }
+              loading.set(self.load(&connection, &cwd, id).fuse());
+            } else {
+              *self.id() = None;
+              self.emit(AcpEvent::SessionCleared);
+            }
+          }
           Some(Command::Prompt(text)) => {
             if queued.is_some() || !turn.is_terminated() {
               self.emit(AcpEvent::Error("A prompt is already in progress".into()));
@@ -177,9 +272,12 @@ impl Session {
           }
           Some(Command::Cancel) => {
             self.permissions().cancel_all()?;
-            if queued.take().is_some() {
+            // While session/new is pending there is no session to notify.
+            // Drop the turn so its prompt cannot be sent after cancellation.
+            if queued.take().is_some() || (!turn.is_terminated() && self.id().is_none()) {
+              turn.set(Fuse::terminated());
               self.emit(AcpEvent::TurnEnded { stop_reason: crate::StopReason::Cancelled });
-            } else if !turn.is_terminated() && let Some(id) = self.id.get() {
+            } else if !turn.is_terminated() && let Some(id) = self.id().as_ref() {
               connection.send_notification(CancelNotification::new(id.clone()))?;
             }
           }
@@ -187,13 +285,11 @@ impl Session {
         },
       }
 
-      if let Some(id) = self.id.get()
+      if initializing.is_terminated()
+        && loading.is_terminated()
         && let Some(text) = queued.take()
       {
-        self.permissions().begin_turn(id.clone());
-        let request =
-          PromptRequest::new(id.clone(), vec![ContentBlock::Text(TextContent::new(text))]);
-        turn.set(connection.send_request(request).block_task().fuse());
+        turn.set(self.prompt(&connection, &cwd, text).fuse());
       }
     }
   }
@@ -201,6 +297,10 @@ impl Session {
 
 fn update_event(update: SessionUpdate) -> Option<AcpEvent> {
   match update {
+    SessionUpdate::UserMessageChunk(ContentChunk {
+      content: ContentBlock::Text(text),
+      ..
+    }) => Some(AcpEvent::UserMessageChunk(text.text)),
     SessionUpdate::AgentMessageChunk(ContentChunk {
       content: ContentBlock::Text(text),
       ..

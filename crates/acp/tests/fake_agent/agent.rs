@@ -43,7 +43,7 @@ fn request_permission(id: u64) {
   }));
 }
 
-fn initialize() {
+fn initialize(history: bool) {
   let init = read();
   assert_eq!(init["method"], "initialize");
   assert_eq!(init["params"]["protocolVersion"], 1);
@@ -51,22 +51,84 @@ fn initialize() {
   assert_eq!(caps["fs"]["readTextFile"], false);
   assert_eq!(caps["fs"]["writeTextFile"], false);
   assert_eq!(caps["terminal"], false);
+  let capabilities = if history {
+    json!({"loadSession":true, "sessionCapabilities":{"list":{}}})
+  } else {
+    json!({})
+  };
   send(json!({"id":init["id"],"result":{
-    "protocolVersion":1, "agentCapabilities":{},
+    "protocolVersion":1, "agentCapabilities":capabilities,
     "agentInfo":{"name":"Fake","version":"1.0"},
     "authMethods":[{"id":"login","name":"Log in"}]
   }}));
+}
 
+fn new_session(id: &str) {
   let new = read();
   assert_eq!(new["method"], "session/new");
   assert_eq!(new["params"]["cwd"], json!(env::temp_dir()));
   assert_eq!(new["params"]["mcpServers"], json!([]));
-  send(json!({"id":new["id"],"result":{"sessionId":"session"}}));
+  send(json!({"id":new["id"],"result":{"sessionId":id}}));
+}
+
+fn list_sessions() {
+  let list = read();
+  assert_eq!(list["method"], "session/list");
+  assert_eq!(list["params"], json!({"cwd":env::temp_dir()}));
+  send(json!({"id":list["id"],"result":{
+    "sessions":[
+      {"sessionId":"saved","cwd":env::temp_dir(),"title":"Review","updatedAt":"2026-12-31T01:02:03.000Z"},
+      {"sessionId":"older","cwd":env::temp_dir()}
+    ],
+    "nextCursor":"unused"
+  }}));
+}
+
+fn history() {
+  list_sessions();
+  list_sessions();
+  let load = read();
+  assert_eq!(load["method"], "session/load");
+  assert_eq!(
+    load["params"],
+    json!({"sessionId":"saved","cwd":env::temp_dir(),"mcpServers":[]})
+  );
+  chunk("agent_message_chunk", "stale");
+  for (kind, text) in [
+    ("user_message_chunk", "first "),
+    ("user_message_chunk", "question"),
+    ("agent_message_chunk", "answer"),
+  ] {
+    send(
+      json!({"method":"session/update","params":{"sessionId":"saved","update":{
+        "sessionUpdate":kind,"content":{"type":"text","text":text}
+      }}}),
+    );
+  }
+  send(json!({"id":load["id"],"result":{}}));
+
+  complete_prompt("saved", "continue");
+  list_sessions();
+  new_session("fresh");
+  complete_prompt("fresh", "first");
+
+  let missing = read();
+  assert_eq!(missing["method"], "session/load");
+  assert_eq!(missing["params"]["sessionId"], "missing");
+  send(json!({"id":missing["id"],"error":{"code":-32602,"message":"missing"}}));
+}
+
+fn complete_prompt(session: &str, text: &str) {
+  let prompt = read();
+  assert_eq!(prompt["method"], "session/prompt");
+  assert_eq!(prompt["params"]["sessionId"], session);
+  assert!(prompt["params"]["prompt"][0]["text"] == text);
+  send(json!({"id":prompt["id"],"result":{"stopReason":"end_turn"}}));
 }
 
 fn full_turn() {
   update(json!({"sessionUpdate": "_future_update"}));
-  chunk("user_message_chunk", "ignored");
+  chunk("user_message_chunk", "user text");
   chunk("agent_thought_chunk", "thinking");
   chunk("agent_message_chunk", "hello ");
   update(json!({
@@ -136,15 +198,34 @@ pub fn run() {
     .open(super::lock_path())
     .unwrap();
   lock.try_lock().unwrap();
-  initialize();
+  let has_history = env::args().any(|arg| arg == "--history");
+  initialize(has_history);
+  if env::args().any(|arg| arg == "--hold-new") {
+    assert_eq!(read()["method"], "session/new");
+    return wait_for_shutdown();
+  }
+  if has_history {
+    history();
+  } else {
+    if env::args().any(|arg| arg == "--fail-first-new") {
+      let new = read();
+      assert_eq!(new["method"], "session/new");
+      send(json!({"id":new["id"],"error":{"code":-32603,"message":"creation failed"}}));
+    }
+    new_session("session");
+  }
   let prompt = read();
   assert_eq!(prompt["method"], "session/prompt");
-  assert_eq!(prompt["params"]["sessionId"], "session");
+  assert_eq!(
+    prompt["params"]["sessionId"],
+    if has_history { "fresh" } else { "session" }
+  );
   let content = &prompt["params"]["prompt"][0];
   assert_eq!(content["type"], "text");
   let id = &prompt["id"];
   match content["text"].as_str().unwrap() {
     "full" => full_turn(),
+    "continue" => send(json!({"id":id,"result":{"stopReason":"end_turn"}})),
     "permission" => delayed_answer(),
     "cancel" => {
       check_cancellations(true);
@@ -174,7 +255,11 @@ pub fn run() {
   ) {
     send(json!({"id":id,"result":{"stopReason":"end_turn"}}));
   }
-  // Wait for the SDK to close stdin. A dropped prompt can also send $/cancel_request.
+  wait_for_shutdown();
+}
+
+fn wait_for_shutdown() {
+  // Wait for the SDK to close stdin. A dropped request can also send $/cancel_request.
   for line in io::stdin().lock().lines() {
     let message: Value = serde_json::from_str(&line.unwrap()).unwrap();
     assert_eq!(message["method"], "$/cancel_request");

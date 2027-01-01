@@ -1,6 +1,6 @@
 //! Headless application orchestration, independent of the desktop UI.
-//!
-//! The GPUI probe remains in the binary, behind the `desktop` feature.
+
+pub mod recent_projects;
 
 #[cfg(test)]
 mod tests {

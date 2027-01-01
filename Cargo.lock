@@ -6442,6 +6442,7 @@ name = "plintel-app"
 version = "0.0.0"
 dependencies = [
  "gpui-kit",
+ "plintel-agents",
  "plintel-ui",
  "tracing-subscriber",
 ]

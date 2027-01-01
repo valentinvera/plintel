@@ -6,14 +6,18 @@ use futures::StreamExt;
 use gpui_kit::base::input::InputEvent;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
-use plintel_acp::{AcpClient, AcpConfig, AcpEvent, PermissionAnswer};
-use plintel_app::conversation::{Conversation, EventEffect, SessionStatus, TranscriptItem};
+use plintel_acp::{AcpClient, AcpConfig, AcpEvent, PermissionAnswer, PermissionOptionId};
+use plintel_app::conversation::{
+  Conversation, EventEffect, PermissionCard, SessionStatus, TranscriptItem,
+};
 use plintel_ui::components::button::{Button, ButtonVariant};
 use plintel_ui::components::scroll_area::ScrollArea;
 use plintel_ui::components::selection::{SelectableText, SelectionArea};
 use plintel_ui::components::textarea::{Textarea, TextareaState};
 use plintel_ui::components::tooltip::Tooltip;
 use plintel_ui::theme::{ThemeMode, ThemeTokens};
+
+const OPENCODE_CONFIG_CONTENT: &str = r#"{"permissions":[{"action":"edit","resource":"*","effect":"ask"},{"action":"shell","resource":"*","effect":"ask"}]}"#;
 
 pub(super) enum ProjectViewEvent {
   Back,
@@ -101,6 +105,10 @@ impl ProjectView {
     let config = AcpConfig {
       program,
       args: vec!["acp".into()],
+      env: vec![(
+        "OPENCODE_CONFIG_CONTENT".into(),
+        OPENCODE_CONFIG_CONTENT.into(),
+      )],
       cwd: self.project.clone(),
     };
     let generation = self.generation;
@@ -154,12 +162,7 @@ impl ProjectView {
             if follow {
               this.scroll.scroll_to_bottom();
             }
-            if let EventEffect::DeclinePermission(request_id) = effect
-              && let Some(client) = this.client.as_ref()
-              && let Err(error) = client.respond_permission(request_id, PermissionAnswer::Cancelled)
-            {
-              tracing::warn!(%error, "failed to decline permission request");
-            }
+            this.perform_effect(effect);
             cx.notify();
             true
           })
@@ -179,6 +182,34 @@ impl ProjectView {
       tracing::info!("OpenCode ACP session stream closed");
     })
     .detach();
+  }
+
+  fn perform_effect(&mut self, effect: EventEffect) {
+    match effect {
+      EventEffect::None => {}
+      EventEffect::SelectPermission {
+        request_id,
+        option_id,
+      } => {
+        if let Some(client) = self.client.as_ref()
+          && let Err(error) =
+            client.respond_permission(request_id, PermissionAnswer::Selected(option_id))
+        {
+          tracing::warn!(%error, "failed to answer permission request");
+        }
+      }
+    }
+  }
+
+  fn answer_permission(
+    &mut self,
+    request_id: u64,
+    option_id: PermissionOptionId,
+    cx: &mut Context<Self>,
+  ) {
+    let effect = self.conversation.answer_permission(request_id, option_id);
+    self.perform_effect(effect);
+    cx.notify();
   }
 
   fn restart(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -352,7 +383,67 @@ impl ProjectView {
       )
   }
 
-  fn render_item(&self, index: usize, item: &TranscriptItem) -> AnyElement {
+  fn render_permission_card(
+    &self,
+    index: usize,
+    card: &PermissionCard,
+    cx: &mut Context<Self>,
+  ) -> AnyElement {
+    if let Some(line) = card.result_line() {
+      return div()
+        .w_full()
+        .min_w_0()
+        .text_color(self.theme.muted_foreground)
+        .child(SelectableText::new(("transcript-item", index), line))
+        .into_any_element();
+    }
+
+    let request_id = card.request_id;
+    let buttons = card
+      .options
+      .iter()
+      .enumerate()
+      .map(|(option_index, option)| {
+        let option_id = option.option_id.clone();
+        let variant = if option.is_reject {
+          ButtonVariant::Destructive
+        } else {
+          ButtonVariant::Default
+        };
+        Button::new(format!("permission-option-{index}-{option_index}"))
+          .variant(variant)
+          .label(option.name.clone())
+          .on_click(cx.listener(move |this, _, _, cx| {
+            this.answer_permission(request_id, option_id.clone(), cx);
+          }))
+      })
+      .collect::<Vec<_>>();
+
+    div()
+      .id(("permission-card", index))
+      .role(Role::Group)
+      .aria_label(format!("Permission request: {}", card.title))
+      .flex()
+      .flex_col()
+      .gap_3()
+      .w_full()
+      .min_w_0()
+      .p_3()
+      .rounded(self.theme.radius)
+      .border_1()
+      .border_color(self.theme.border)
+      .bg(self.theme.card)
+      .text_color(self.theme.card_foreground)
+      .child(
+        div()
+          .font_weight(FontWeight::MEDIUM)
+          .child(card.title.clone()),
+      )
+      .child(div().flex().flex_wrap().gap_2().children(buttons))
+      .into_any_element()
+  }
+
+  fn render_item(&self, index: usize, item: &TranscriptItem, cx: &mut Context<Self>) -> AnyElement {
     match item {
       TranscriptItem::User(text) => div()
         .flex()
@@ -398,6 +489,7 @@ impl ProjectView {
           text.clone(),
         ))
         .into_any_element(),
+      TranscriptItem::Permission(card) => self.render_permission_card(index, card, cx),
       TranscriptItem::Divider(text) => div()
         .flex()
         .items_center()
@@ -469,13 +561,13 @@ impl ProjectView {
       .child(content)
   }
 
-  fn render_transcript(&self) -> impl IntoElement {
+  fn render_transcript(&self, cx: &mut Context<Self>) -> impl IntoElement {
     let items = self
       .conversation
       .items()
       .iter()
       .enumerate()
-      .map(|(index, item)| self.render_item(index, item))
+      .map(|(index, item)| self.render_item(index, item, cx))
       .collect::<Vec<_>>();
     let is_empty = items.is_empty();
 
@@ -575,7 +667,7 @@ impl Render for ProjectView {
       .text_color(self.theme.foreground)
       .text_sm()
       .child(self.render_header(cx))
-      .child(self.render_transcript())
+      .child(self.render_transcript(cx))
       .child(self.render_composer(cx))
   }
 }

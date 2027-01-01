@@ -13,6 +13,7 @@ fn opencode_opens_a_session() {
   let (client, mut events) = AcpClient::start(AcpConfig {
     program: program.into(),
     args: vec!["acp".into()],
+    env: Vec::new(),
     cwd: env::current_dir().unwrap(),
   })
   .unwrap();

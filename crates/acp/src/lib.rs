@@ -18,6 +18,9 @@ use futures::channel::mpsc;
 pub struct AcpConfig {
   pub program: PathBuf,
   pub args: Vec<String>,
+  /// Extra environment variables set on the agent process, on top of the
+  /// inherited environment. Values are never logged.
+  pub env: Vec<(String, String)>,
   /// Absolute workspace directory supplied to `session/new`.
   pub cwd: PathBuf,
 }

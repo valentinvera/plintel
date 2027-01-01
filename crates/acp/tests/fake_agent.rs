@@ -58,8 +58,17 @@ fn config() -> AcpConfig {
   AcpConfig {
     program: env::current_exe().unwrap(),
     args: vec!["--stdio".into()],
+    env: Vec::new(),
     cwd: env::temp_dir(),
   }
+}
+
+fn config_with_env() -> AcpConfig {
+  let mut config = config();
+  config
+    .env
+    .push(("PLINTEL_TEST_ENV".into(), "from-config".into()));
+  config
 }
 
 fn next(events: &mut EventStream) -> AcpEvent {
@@ -67,7 +76,11 @@ fn next(events: &mut EventStream) -> AcpEvent {
 }
 
 fn start(prompt: &str) -> (AcpClient, EventStream) {
-  let (client, mut events) = AcpClient::start(config()).unwrap();
+  start_with(config(), prompt)
+}
+
+fn start_with(config: AcpConfig, prompt: &str) -> (AcpClient, EventStream) {
+  let (client, mut events) = AcpClient::start(config).unwrap();
   let init = next(&mut events);
   let AcpEvent::Initialized {
     agent_name,
@@ -206,6 +219,22 @@ fn auth_required(lock: &File) {
   assert_exited(&mut events, lock);
 }
 
+fn environment_reaches_agent(lock: &File) {
+  let (client, mut events) = start_with(config_with_env(), "env");
+  assert_eq!(
+    next(&mut events),
+    AcpEvent::AgentMessageChunk("from-config".into())
+  );
+  assert_eq!(
+    next(&mut events),
+    AcpEvent::TurnEnded {
+      stop_reason: StopReason::EndTurn
+    }
+  );
+  client.shutdown();
+  assert_exited(&mut events, lock);
+}
+
 fn exit_mid_prompt(lock: &File) {
   let (client, mut events) = start("exit");
   assert_eq!(
@@ -248,6 +277,8 @@ fn run_tests(lock: &File) {
   println!("drop with pending requests ... ok");
   auth_required(lock);
   println!("authentication required ... ok");
+  environment_reaches_agent(lock);
+  println!("environment reaches child ... ok");
   exit_mid_prompt(lock);
   println!("exit mid-prompt ... ok");
 }

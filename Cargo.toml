@@ -1,0 +1,29 @@
+[workspace]
+members = ["apps/desktop", "crates/ui"]
+resolver = "3"
+
+[workspace.package]
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.101.0"
+publish = false
+
+[workspace.dependencies]
+plintel-ui = { path = "crates/ui" }
+gpui-kit = "=1.1.0"
+ruxtui = "=0.4.1"
+gpuicn = "=0.18.3"
+ely-gpui-component = { git = "https://github.com/ELY-Open-Source/Ely-GPUI-Components", rev = "38e4bdcc8b1c8992198d31441e5006ba820d6244" }
+tracing = "=0.1.45"
+tracing-subscriber = { version = "=0.3.24", features = ["env-filter"] }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+dbg_macro = "deny"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

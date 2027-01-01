@@ -1,0 +1,41 @@
+# Review each new rejection; do not widen allow or ignore advisories just to pass CI.
+# Plintel itself has no software license (13/11/2026): Copyright © Plintel. All rights reserved.
+# 13/11/2026: allowed 0BSD and MPL-2.0 after reviewing the crates that needed them.
+# 0BSD (enum-iterator, enum-iterator-derive, via GPUI Kit) is more permissive than MIT.
+# MPL-2.0 is file-level copyleft on unmodified third-party crates: option-ext (directories),
+# cssparser/cssparser-macros/dtoa-short/selectors (dom_smoothie → sources), and dwrote
+# (Windows fonts). Distributing a binary requires MPL notices and the corresponding
+# third-party source (or a written offer) for those files. This is not a license for Plintel.
+[graph]
+targets = ["x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc"]
+all-features = true
+
+[advisories]
+yanked = "deny"
+# 15/11/2026: only flag unmaintained crates that are direct deps of workspace crates.
+# Reviewed: the unmaintained ones (e.g. RUSTSEC-2024-0384 instant) are transitive via
+# GPUI/zbus with no safe upgrade. Vulnerabilities still fail CI.
+unmaintained = "workspace"
+
+[licenses]
+confidence-threshold = 0.93
+allow = ["MIT", "Apache-2.0", "Apache-2.0 WITH LLVM-exception", "BSD-2-Clause", "BSD-3-Clause", "ISC", "Zlib", "Unicode-3.0", "Unicode-DFS-2016", "BSL-1.0", "CC0-1.0", "0BSD", "MPL-2.0"]
+private = { ignore = true }
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+# Internal path deps have no version; allowed because every workspace crate is publish = false.
+allow-wildcard-paths = true
+deny = [
+  { name = "ui", reason = "Do not include Zed's GPL ui in this proprietary (no-license) product" },
+  { name = "editor", reason = "Do not include Zed's GPL editor" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+# A git dependency requires an explicit exception per repo + reviewed SHA.
+allow-git = ["https://github.com/ELY-Open-Source/Ely-GPUI-Components"]
+# ELY-Open-Source/Ely-GPUI-Components is reviewed at rev 38e4bdcc8b1c8992198d31441e5006ba820d6244.

@@ -1,0 +1,23 @@
+[package]
+name = "plintel-app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = []
+desktop = ["dep:gpui-kit", "dep:plintel-ui", "dep:tracing-subscriber", "plintel-ui/desktop"]
+
+[[bin]]
+name = "plintel"
+path = "src/main.rs"
+required-features = ["desktop"]
+
+[dependencies]
+plintel-ui = { workspace = true, optional = true }
+gpui-kit = { workspace = true, optional = true }
+tracing-subscriber = { workspace = true, optional = true }

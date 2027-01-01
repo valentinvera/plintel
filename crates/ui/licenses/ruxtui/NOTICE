@@ -1,0 +1,13 @@
+RuxtUI
+Copyright 2026 Nathan Nogueira
+
+Developed by Nathan Nogueira.
+https://github.com/RuxtUI/ruxtui-core
+
+This product includes work of other projects, each under its own license:
+
+- Geist and Geist Mono, Copyright 2026 The Geist Project Authors.
+  SIL Open Font License 1.1, in the OFL.txt file beside the fonts.
+- Lucide icons, Copyright (c) 2026 Lucide Icons and Contributors.
+  ISC License. Some icons come from Feather, Copyright (c) 2013-present
+  Cole Bemis, MIT License. Both are in assets/icons/LICENSE of the ruxtui crate.

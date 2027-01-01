@@ -76,7 +76,8 @@ fn full_turn() {
     "kind":"search",
     "status":"in_progress",
     "locations":[{"path":"/workspace/src"},{"path":"/workspace/Cargo.toml"}],
-    "rawInput":{"command":"ls -la"}
+    "rawInput":{"command":"ls -la"},
+    "content":[{"type":"diff","path":"/workspace/new.txt","newText":"created\n"}]
   }));
   update(json!({
     "sessionUpdate":"tool_call_update",
@@ -90,7 +91,11 @@ fn full_turn() {
     "kind":"read",
     "status":"completed",
     "locations":[{"path":"/workspace/src/main.rs"}],
-    "rawInput":{"command":"cat Cargo.toml"}
+    "rawInput":{"command":"cat Cargo.toml"},
+    "content":[
+      {"type":"content","content":{"type":"text","text":"ignored"}},
+      {"type":"diff","path":"/workspace/src/main.rs","oldText":"old\n","newText":"new\n"}
+    ]
   }));
   chunk("agent_message_chunk", "world");
 }

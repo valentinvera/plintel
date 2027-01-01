@@ -64,6 +64,7 @@ pub enum AcpEvent {
     status: ToolCallStatus,
     locations: Vec<PathBuf>,
     command: Option<String>,
+    diffs: Vec<FileDiff>,
   },
   ToolCallUpdate {
     id: ToolCallId,
@@ -72,6 +73,7 @@ pub enum AcpEvent {
     status: Option<ToolCallStatus>,
     locations: Option<Vec<PathBuf>>,
     command: Option<String>,
+    diffs: Option<Vec<FileDiff>>,
   },
   PermissionRequested {
     request_id: u64,

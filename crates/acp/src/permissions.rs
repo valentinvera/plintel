@@ -89,9 +89,18 @@ fn permission_event(request_id: u64, request: RequestPermissionRequest) -> AcpEv
   let tool_call_id = request.tool_call.tool_call_id;
   let fields = request.tool_call.fields;
   let title = fields.title.unwrap_or_else(|| tool_call_id.to_string());
-  let diffs = fields
-    .content
-    .unwrap_or_default()
+  let diffs = file_diffs(fields.content.unwrap_or_default());
+  AcpEvent::PermissionRequested {
+    request_id,
+    tool_call_id,
+    title,
+    options: request.options,
+    diffs,
+  }
+}
+
+pub(super) fn file_diffs(content: Vec<ToolCallContent>) -> Vec<FileDiff> {
+  content
     .into_iter()
     .filter_map(|block| match block {
       ToolCallContent::Diff(diff) => Some(FileDiff {
@@ -101,14 +110,7 @@ fn permission_event(request_id: u64, request: RequestPermissionRequest) -> AcpEv
       }),
       _ => None,
     })
-    .collect();
-  AcpEvent::PermissionRequested {
-    request_id,
-    tool_call_id,
-    title,
-    options: request.options,
-    diffs,
-  }
+    .collect()
 }
 
 fn cancel(responder: Reply) -> acp::Result<()> {

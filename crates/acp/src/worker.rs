@@ -24,7 +24,10 @@ use futures::{
   select_biased,
 };
 
-use crate::{AcpConfig, AcpEvent, Command, SessionId, permissions::Permissions};
+use crate::{
+  AcpConfig, AcpEvent, Command, SessionId,
+  permissions::{Permissions, file_diffs},
+};
 
 struct Session {
   events: UnboundedSender<AcpEvent>,
@@ -217,6 +220,7 @@ fn update_event(update: SessionUpdate) -> Option<AcpEvent> {
         .map(|location| location.path)
         .collect(),
       command: tool_command(call.raw_input.as_ref()),
+      diffs: file_diffs(call.content),
     }),
     SessionUpdate::ToolCallUpdate(call) => Some(AcpEvent::ToolCallUpdate {
       id: call.tool_call_id,
@@ -230,6 +234,7 @@ fn update_event(update: SessionUpdate) -> Option<AcpEvent> {
           .collect()
       }),
       command: tool_command(call.fields.raw_input.as_ref()),
+      diffs: call.fields.content.map(file_diffs),
     }),
     _ => None,
   }
@@ -237,4 +242,78 @@ fn update_event(update: SessionUpdate) -> Option<AcpEvent> {
 
 fn tool_command(raw_input: Option<&serde_json::Value>) -> Option<String> {
   raw_input?.get("command")?.as_str().map(ToOwned::to_owned)
+}
+
+#[cfg(test)]
+mod tests {
+  use agent_client_protocol::v1::schema::{
+    Diff, SessionUpdate, ToolCall, ToolCallContent, ToolCallUpdate, ToolCallUpdateFields,
+  };
+
+  use super::update_event;
+  use crate::{AcpEvent, FileDiff};
+
+  fn diff_blocks() -> Vec<ToolCallContent> {
+    vec![
+      ToolCallContent::from("description"),
+      Diff::new("/project/edit.txt", "alpha\nBETA\ngamma\n")
+        .old_text("alpha\nbeta\ngamma\n")
+        .into(),
+    ]
+  }
+
+  fn expected_diffs() -> Vec<FileDiff> {
+    vec![FileDiff {
+      path: "/project/edit.txt".into(),
+      old_text: Some("alpha\nbeta\ngamma\n".into()),
+      new_text: "alpha\nBETA\ngamma\n".into(),
+    }]
+  }
+
+  #[test]
+  fn tool_call_maps_diff_content_and_ignores_other_blocks() {
+    let call = ToolCall::new("edit", "Edit file").content(diff_blocks());
+    let event = update_event(SessionUpdate::ToolCall(call)).expect("tool call event");
+    assert!(matches!(
+      event,
+      AcpEvent::ToolCall { diffs, .. } if diffs == expected_diffs()
+    ));
+
+    let without_content = update_event(SessionUpdate::ToolCall(ToolCall::new("read", "Read")))
+      .expect("tool call event");
+    assert!(matches!(
+      without_content,
+      AcpEvent::ToolCall { diffs, .. } if diffs.is_empty()
+    ));
+  }
+
+  #[test]
+  fn tool_call_update_maps_present_diff_content_and_ignores_other_blocks() {
+    let update = ToolCallUpdate::new("edit", ToolCallUpdateFields::new().content(diff_blocks()));
+    let event = update_event(SessionUpdate::ToolCallUpdate(update)).expect("update event");
+    assert!(matches!(
+      event,
+      AcpEvent::ToolCallUpdate { diffs: Some(diffs), .. } if diffs == expected_diffs()
+    ));
+
+    let non_diff = ToolCallUpdate::new(
+      "edit",
+      ToolCallUpdateFields::new().content(vec![ToolCallContent::from("description")]),
+    );
+    let event = update_event(SessionUpdate::ToolCallUpdate(non_diff)).expect("update event");
+    assert!(matches!(
+      event,
+      AcpEvent::ToolCallUpdate { diffs: Some(diffs), .. } if diffs.is_empty()
+    ));
+  }
+
+  #[test]
+  fn tool_call_update_without_content_has_no_diffs() {
+    let update = ToolCallUpdate::new("edit", ToolCallUpdateFields::new());
+    let event = update_event(SessionUpdate::ToolCallUpdate(update)).expect("update event");
+    assert!(matches!(
+      event,
+      AcpEvent::ToolCallUpdate { diffs: None, .. }
+    ));
+  }
 }

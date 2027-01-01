@@ -1,0 +1,6 @@
+---
+description: Single Plintel context entry point
+alwaysApply: true
+---
+
+Read [AGENTS.md](../../AGENTS.md) at the root before acting. It defines approved decisions and reading order. Do not duplicate the manual or the rules here.

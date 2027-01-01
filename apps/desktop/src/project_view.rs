@@ -12,6 +12,7 @@ use plintel_app::conversation::{
   Conversation, EventEffect, PermissionCard, SessionStatus, ToolCallState, TranscriptItem,
 };
 use plintel_ui::components::button::{Button, ButtonSize, ButtonVariant};
+use plintel_ui::components::diff_view::DiffView;
 use plintel_ui::components::markdown::Markdown;
 use plintel_ui::components::scroll_area::ScrollArea;
 use plintel_ui::components::selection::{SelectableText, SelectionArea};
@@ -456,6 +457,14 @@ impl ProjectView {
           .font_weight(FontWeight::MEDIUM)
           .child(card.title.clone()),
       )
+      .children(card.diffs.iter().enumerate().map(|(file_index, diff)| {
+        DiffView::new(
+          format!("permission-diff-{index}-{file_index}"),
+          diff.path.clone(),
+          diff.content.clone(),
+        )
+        .new_file(diff.is_new)
+      }))
       .child(div().flex().flex_wrap().gap_2().children(buttons))
       .into_any_element()
   }

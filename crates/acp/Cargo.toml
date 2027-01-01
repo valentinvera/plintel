@@ -14,10 +14,8 @@ name = "plintel_acp"
 [dependencies]
 agent-client-protocol.workspace = true
 futures.workspace = true
-tracing.workspace = true
-
-[dev-dependencies]
 serde_json.workspace = true
+tracing.workspace = true
 
 [[test]]
 name = "fake_agent"

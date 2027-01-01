@@ -209,12 +209,32 @@ fn update_event(update: SessionUpdate) -> Option<AcpEvent> {
     SessionUpdate::ToolCall(call) => Some(AcpEvent::ToolCall {
       id: call.tool_call_id,
       title: call.title,
+      kind: call.kind,
       status: call.status,
+      locations: call
+        .locations
+        .into_iter()
+        .map(|location| location.path)
+        .collect(),
+      command: tool_command(call.raw_input.as_ref()),
     }),
     SessionUpdate::ToolCallUpdate(call) => Some(AcpEvent::ToolCallUpdate {
       id: call.tool_call_id,
+      title: call.fields.title,
+      kind: call.fields.kind,
       status: call.fields.status,
+      locations: call.fields.locations.map(|locations| {
+        locations
+          .into_iter()
+          .map(|location| location.path)
+          .collect()
+      }),
+      command: tool_command(call.fields.raw_input.as_ref()),
     }),
     _ => None,
   }
+}
+
+fn tool_command(raw_input: Option<&serde_json::Value>) -> Option<String> {
+  raw_input?.get("command")?.as_str().map(ToOwned::to_owned)
 }

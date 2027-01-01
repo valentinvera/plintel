@@ -52,13 +52,16 @@ impl Permissions {
       .pending
       .insert(request_id, Pending { responder, options });
 
+    let tool_call_id = request.tool_call.tool_call_id;
+    let title = request
+      .tool_call
+      .fields
+      .title
+      .unwrap_or_else(|| tool_call_id.to_string());
     let event = AcpEvent::PermissionRequested {
       request_id,
-      title: request
-        .tool_call
-        .fields
-        .title
-        .unwrap_or_else(|| request.tool_call.tool_call_id.to_string()),
+      tool_call_id,
+      title,
       options: request.options,
     };
     if events.unbounded_send(event).is_err() {

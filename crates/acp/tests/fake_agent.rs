@@ -13,7 +13,7 @@ use std::{
 use futures::{StreamExt, executor::block_on};
 use plintel_acp::{
   AcpClient, AcpConfig, AcpError, AcpEvent, EventStream, PermissionAnswer, StopReason,
-  ToolCallStatus,
+  ToolCallStatus, ToolKind,
 };
 
 const MARKER: &str = "PLINTEL_FAKE_ACP_AGENT";
@@ -116,12 +116,14 @@ fn permission(events: &mut EventStream) -> u64 {
   let event = next(events);
   let AcpEvent::PermissionRequested {
     request_id,
+    tool_call_id,
     title,
     options,
   } = event
   else {
     panic!("expected PermissionRequested, got {event:?}");
   };
+  assert_eq!(tool_call_id, "tool".into());
   assert_eq!(title, "Write file");
   assert_eq!(options[1].option_id, "allow".into());
   request_id
@@ -142,14 +144,35 @@ fn full_turn(lock: &File) {
     AcpEvent::ToolCall {
       id: "tool".into(),
       title: "List".into(),
+      kind: ToolKind::Search,
       status: ToolCallStatus::InProgress,
+      locations: vec![
+        PathBuf::from("/workspace/src"),
+        PathBuf::from("/workspace/Cargo.toml")
+      ],
+      command: Some("ls -la".into()),
     }
   );
   assert_eq!(
     next(&mut events),
     AcpEvent::ToolCallUpdate {
       id: "tool".into(),
+      title: None,
+      kind: None,
+      status: None,
+      locations: None,
+      command: None,
+    }
+  );
+  assert_eq!(
+    next(&mut events),
+    AcpEvent::ToolCallUpdate {
+      id: "tool".into(),
+      title: Some("List files".into()),
+      kind: Some(ToolKind::Read),
       status: Some(ToolCallStatus::Completed),
+      locations: Some(vec![PathBuf::from("/workspace/src/main.rs")]),
+      command: Some("cat Cargo.toml".into()),
     }
   );
   assert_eq!(

@@ -1,12 +1,14 @@
 //! Startup pattern adapted from GPUI Kit Getting Started (Apache-2.0 examples):
 //! https://gpui-kit.com/docs/getting-started
+mod project_view;
+mod root;
 mod showcase;
 mod start_screen;
 
 use gpui_kit::*;
 use plintel_ui::theme::ThemeMode;
+use root::RootView;
 use showcase::Showcase;
-use start_screen::StartScreen;
 
 fn main() {
   tracing_subscriber::fmt()
@@ -34,7 +36,7 @@ fn main() {
         };
         gpui_kit::open_window(options, cx, move |window, cx| {
           window.set_window_title("Plintel");
-          cx.new(|cx| StartScreen::new(mode, cx))
+          cx.new(|cx| RootView::new(mode, window, cx))
         })
         .detach_and_log_err(cx);
       }

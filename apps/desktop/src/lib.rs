@@ -1,5 +1,6 @@
 //! Headless application orchestration, independent of the desktop UI.
 
+pub mod conversation;
 pub mod recent_projects;
 
 #[cfg(test)]

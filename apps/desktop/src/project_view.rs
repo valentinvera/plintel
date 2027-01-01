@@ -2,15 +2,18 @@
 
 use std::collections::HashSet;
 use std::path::PathBuf;
+use std::time::SystemTime;
 
 use futures::StreamExt;
 use gpui_kit::base::input::InputEvent;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
-use plintel_acp::{AcpClient, AcpConfig, AcpEvent, PermissionAnswer, PermissionOptionId};
+use plintel_acp::{
+  AcpClient, AcpConfig, AcpEvent, PermissionAnswer, PermissionOptionId, SessionId,
+};
 use plintel_app::conversation::{
   Conversation, EventEffect, FileChange, PermissionCard, SessionStatus, ToolCallRow, ToolCallState,
-  TranscriptItem,
+  TranscriptItem, relative_time,
 };
 use plintel_ui::components::button::{Button, ButtonSize, ButtonVariant};
 use plintel_ui::components::diff_view::DiffView;
@@ -166,7 +169,12 @@ impl ProjectView {
             if this.generation != generation {
               return false;
             }
-            let follow = this.is_at_bottom();
+            if matches!(event, AcpEvent::SessionCleared) {
+              this.reset_transcript_view();
+            }
+            let follow = this.is_at_bottom()
+              || (this.conversation.status() == SessionStatus::Clearing
+                && matches!(event, AcpEvent::Error(_)));
             let effect = this.conversation.apply_event(event);
             if follow {
               this.scroll.scroll_to_bottom();
@@ -196,6 +204,13 @@ impl ProjectView {
   fn perform_effect(&mut self, effect: EventEffect) {
     match effect {
       EventEffect::None => {}
+      EventEffect::RefreshSessions => {
+        if let Some(client) = &self.client
+          && client.list_sessions().is_err()
+        {
+          self.conversation.apply_event(AcpEvent::SessionListFailed);
+        }
+      }
       EventEffect::SelectPermission {
         request_id,
         option_id,
@@ -215,6 +230,44 @@ impl ProjectView {
         }
       }
     }
+  }
+
+  fn reset_transcript_view(&mut self) {
+    self.scroll = ScrollHandle::new();
+    self.expanded_thoughts.clear();
+    self.expanded_tool_diffs.clear();
+  }
+
+  fn switch_session(
+    &mut self,
+    target: Option<SessionId>,
+    window: &mut Window,
+    cx: &mut Context<Self>,
+  ) {
+    if self.conversation.status() != SessionStatus::Ready {
+      return;
+    }
+    let Some(client) = &self.client else {
+      return;
+    };
+    let loading = target.is_some();
+    let result = match target {
+      Some(id) => client.load_session(id),
+      None => client.new_session(),
+    };
+    if let Err(error) = result {
+      self.conversation.apply_event(AcpEvent::Error(format!(
+        "Couldn't switch sessions: {error}"
+      )));
+      self.scroll.scroll_to_bottom();
+    } else if loading {
+      self.reset_transcript_view();
+      self.conversation.begin_load();
+    } else {
+      self.conversation.begin_new_session();
+    }
+    cx.focus_view(&self.composer, window);
+    cx.notify();
   }
 
   fn stop(&mut self, cx: &mut Context<Self>) {
@@ -287,7 +340,9 @@ impl ProjectView {
 
   fn status_color(&self) -> Hsla {
     match self.conversation.status() {
-      SessionStatus::Starting => self.theme.muted_foreground,
+      SessionStatus::Starting | SessionStatus::Loading | SessionStatus::Clearing => {
+        self.theme.muted_foreground
+      }
       SessionStatus::Ready => self.theme.success,
       SessionStatus::Working => self.theme.warning,
       SessionStatus::AuthRequired | SessionStatus::NotInstalled | SessionStatus::Exited => {
@@ -298,9 +353,11 @@ impl ProjectView {
 
   fn status_text_color(&self) -> Hsla {
     match self.conversation.status() {
-      SessionStatus::Starting | SessionStatus::Ready | SessionStatus::Working => {
-        self.theme.muted_foreground
-      }
+      SessionStatus::Starting
+      | SessionStatus::Loading
+      | SessionStatus::Clearing
+      | SessionStatus::Ready
+      | SessionStatus::Working => self.theme.muted_foreground,
       SessionStatus::AuthRequired | SessionStatus::NotInstalled | SessionStatus::Exited => {
         self.theme.destructive
       }
@@ -394,6 +451,15 @@ impl ProjectView {
                   ),
               ),
           )
+          .when(!self.conversation.items().is_empty(), |header| {
+            header.child(
+              Button::new("new-session")
+                .variant(ButtonVariant::Outline)
+                .label("New session")
+                .disabled(status != SessionStatus::Ready)
+                .on_click(cx.listener(|this, _, window, cx| this.switch_session(None, window, cx))),
+            )
+          })
           .when(status.can_restart(), |header| {
             header.child(
               Button::new("restart-session")
@@ -736,7 +802,70 @@ impl ProjectView {
     }
   }
 
-  fn render_empty_state(&self) -> impl IntoElement {
+  fn render_recent_sessions(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    let now = SystemTime::now();
+    let disabled = self.conversation.status() != SessionStatus::Ready;
+    let rows = self.conversation.sessions().iter().map(|session| {
+      let id = session.id.clone();
+      let title = session
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|title| !title.is_empty())
+        .unwrap_or("Untitled session");
+      let time = session
+        .updated_at
+        .as_deref()
+        .and_then(|value| relative_time(value, now));
+      let label = match &time {
+        Some(time) => format!("Resume {title}, {time}"),
+        None => format!("Resume {title}"),
+      };
+      Button::new(format!("resume-{id}"))
+        .variant(ButtonVariant::Ghost)
+        .aria_label(label)
+        .disabled(disabled)
+        .w_full()
+        .px_2()
+        .gap_3()
+        .font_weight(FontWeight::NORMAL)
+        .on_click(cx.listener(move |this, _, window, cx| {
+          this.switch_session(Some(id.clone()), window, cx);
+        }))
+        .child(div().flex_1().min_w_0().truncate().child(title.to_owned()))
+        .when_some(time, |row, time| {
+          row.child(
+            div()
+              .flex_shrink_0()
+              .text_color(self.theme.muted_foreground)
+              .child(time),
+          )
+        })
+    });
+
+    div()
+      .id("recent-sessions")
+      .role(Role::Group)
+      .aria_label("Recent sessions")
+      .flex()
+      .flex_col()
+      .w_full()
+      .max_w(rems(36.))
+      .mt_6()
+      .text_left()
+      .child(
+        div()
+          .px_2()
+          .mb_1()
+          .text_sm()
+          .font_weight(FontWeight::MEDIUM)
+          .text_color(self.theme.muted_foreground)
+          .child("Recent sessions"),
+      )
+      .children(rows)
+  }
+
+  fn render_empty_state(&self, cx: &mut Context<Self>) -> impl IntoElement {
     let status = self.conversation.status();
     let name = self
       .project
@@ -755,6 +884,7 @@ impl ProjectView {
       .w_full()
       .max_w(rems(48.))
       .px_6()
+      .py_6()
       .text_center();
 
     let content = if status == SessionStatus::Starting {
@@ -779,18 +909,28 @@ impl ProjectView {
             .text_color(self.theme.muted_foreground)
             .child("Enter to send, Shift+Enter for a new line."),
         )
+        .when(!self.conversation.sessions().is_empty(), |content| {
+          content.child(self.render_recent_sessions(cx))
+        })
     };
 
     div()
-      .absolute()
-      .inset_0()
       .flex()
-      .items_center()
+      .flex_col()
+      .flex_1()
+      .min_h_0()
       .justify_center()
-      .child(content)
+      .child(
+        ScrollArea::new("empty-conversation", "Conversation")
+          .w_full()
+          .child(div().flex().justify_center().w_full().child(content)),
+      )
   }
 
   fn render_transcript(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    if self.conversation.items().is_empty() {
+      return self.render_empty_state(cx).into_any_element();
+    }
     let items = self
       .conversation
       .items()
@@ -798,7 +938,6 @@ impl ProjectView {
       .enumerate()
       .map(|(index, item)| self.render_item(index, item, cx))
       .collect::<Vec<_>>();
-    let is_empty = items.is_empty();
 
     div()
       .relative()
@@ -825,9 +964,7 @@ impl ProjectView {
             ),
           ),
       )
-      .when(is_empty, |transcript| {
-        transcript.child(self.render_empty_state())
-      })
+      .into_any_element()
   }
 
   fn render_composer(&self, cx: &mut Context<Self>) -> impl IntoElement {

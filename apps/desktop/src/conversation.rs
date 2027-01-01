@@ -4,13 +4,15 @@
 //! and what the user should see.
 
 mod file_change;
+mod session_time;
 
 pub use file_change::FileChange;
+pub use session_time::relative_time;
 use std::path::{Path, PathBuf};
 
 use plintel_acp::{
-  AcpEvent, FileDiff, PermissionOptionId, PermissionOptionKind, StopReason, ToolCallId,
-  ToolCallStatus, ToolKind,
+  AcpEvent, FileDiff, PermissionOptionId, PermissionOptionKind, SessionSummary, StopReason,
+  ToolCallId, ToolCallStatus, ToolKind,
 };
 
 /// Guidance shown when the agent requires authentication.
@@ -19,11 +21,15 @@ pub const AUTH_REQUIRED_MESSAGE: &str = "OpenCode needs you to sign in. Run `ope
 /// Lifecycle state of the agent session currently shown by the view.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum SessionStatus {
-  /// The agent process is launching and creating a session.
+  /// The agent process is launching and initializing.
   #[default]
   Starting,
-  /// The session is open and accepts a prompt.
+  /// The agent accepts a prompt with or without a current session.
   Ready,
+  /// Replaying a saved conversation.
+  Loading,
+  /// Waiting for the worker to clear the current session.
+  Clearing,
   /// A prompt is being answered.
   Working,
   /// No OpenCode executable was detected.
@@ -40,6 +46,8 @@ impl SessionStatus {
     match self {
       Self::Starting => "Starting OpenCode…",
       Self::Ready => "Ready",
+      Self::Loading => "Loading session…",
+      Self::Clearing => "Clearing session…",
       Self::Working => "Working…",
       Self::NotInstalled => "OpenCode isn't installed.",
       Self::AuthRequired => AUTH_REQUIRED_MESSAGE,
@@ -229,7 +237,7 @@ fn display_path(path: &Path, project_root: &Path) -> String {
 /// One entry in the conversation transcript.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum TranscriptItem {
-  /// A message typed by the user.
+  /// A typed or replayed user message.
   User(String),
   /// Plain text streamed by the agent.
   Agent(String),
@@ -252,6 +260,8 @@ pub enum TranscriptItem {
 pub enum EventEffect {
   /// Nothing further is needed.
   None,
+  /// Request updated session titles from the agent.
+  RefreshSessions,
   /// Send the selected option to the agent for this request.
   SelectPermission {
     request_id: u64,
@@ -267,11 +277,12 @@ pub struct Conversation {
   project_root: PathBuf,
   status: SessionStatus,
   items: Vec<TranscriptItem>,
+  sessions: Vec<SessionSummary>,
   stop_requested: bool,
 }
 
 impl Conversation {
-  /// Starts a new conversation that waits for its first session.
+  /// Starts a new conversation that waits for initialization.
   pub fn new(project_root: impl Into<PathBuf>) -> Self {
     Self {
       project_root: project_root.into(),
@@ -296,6 +307,22 @@ impl Conversation {
   /// Transcript entries in display order.
   pub fn items(&self) -> &[TranscriptItem] {
     &self.items
+  }
+
+  /// Most recent project sessions in the order returned by the agent.
+  pub fn sessions(&self) -> &[SessionSummary] {
+    &self.sessions
+  }
+
+  /// Clear the previous transcript before the first replay notification arrives.
+  pub fn begin_load(&mut self) {
+    self.items.clear();
+    self.status = SessionStatus::Loading;
+  }
+
+  /// Keep the current transcript until the worker confirms the reset.
+  pub fn begin_new_session(&mut self) {
+    self.status = SessionStatus::Clearing;
   }
 
   /// Records a user prompt immediately and marks the turn as running.
@@ -413,14 +440,44 @@ impl Conversation {
   /// Applies one agent event to the transcript and status.
   pub fn apply_event(&mut self, event: AcpEvent) -> EventEffect {
     match event {
-      AcpEvent::Initialized { .. } => EventEffect::None,
+      AcpEvent::Initialized { .. } => {
+        if self.status == SessionStatus::Starting {
+          self.status = SessionStatus::Ready;
+        }
+        EventEffect::None
+      }
       AcpEvent::AgentThoughtChunk(text) => {
         self.append_thought(&text);
         EventEffect::None
       }
-      AcpEvent::SessionStarted { .. } => {
-        if self.status == SessionStatus::Starting {
-          self.status = SessionStatus::Ready;
+      AcpEvent::SessionStarted { .. } => EventEffect::None,
+      AcpEvent::SessionCleared => {
+        self.items.clear();
+        self.status = SessionStatus::Ready;
+        EventEffect::RefreshSessions
+      }
+      AcpEvent::SessionsListed(mut sessions) => {
+        sessions.truncate(8);
+        self.sessions = sessions;
+        EventEffect::None
+      }
+      AcpEvent::SessionListFailed => {
+        self.items.push(TranscriptItem::Notice(
+          "Couldn't refresh recent sessions.".into(),
+        ));
+        EventEffect::None
+      }
+      AcpEvent::SessionLoaded { .. } => {
+        self.end_streaming_thought();
+        self.status = SessionStatus::Ready;
+        EventEffect::None
+      }
+      AcpEvent::UserMessageChunk(text) => {
+        if let Some(TranscriptItem::User(message)) = self.items.last_mut() {
+          message.push_str(&text);
+        } else {
+          self.end_streaming_thought();
+          self.items.push(TranscriptItem::User(text));
         }
         EventEffect::None
       }
@@ -535,7 +592,7 @@ impl Conversation {
         }
         self.status = SessionStatus::Ready;
         self.stop_requested = false;
-        EventEffect::None
+        EventEffect::RefreshSessions
       }
       AcpEvent::AuthRequired { .. } => {
         self.cancel_pending_permissions();
@@ -547,8 +604,15 @@ impl Conversation {
       AcpEvent::Error(message) => {
         self.cancel_pending_permissions();
         self.end_streaming_thought();
+        if self.status == SessionStatus::Loading {
+          // The worker kept the previous session. Discard any partial replay.
+          self.items.clear();
+        }
         self.items.push(TranscriptItem::Error(message));
-        if self.status == SessionStatus::Working {
+        if matches!(
+          self.status,
+          SessionStatus::Working | SessionStatus::Loading | SessionStatus::Clearing
+        ) {
           self.status = SessionStatus::Ready;
         }
         self.stop_requested = false;
@@ -752,14 +816,129 @@ mod tests {
     }
   }
 
+  fn initialized() -> AcpEvent {
+    AcpEvent::Initialized {
+      agent_name: None,
+      agent_version: None,
+      auth_methods: Vec::new(),
+    }
+  }
+
   fn started() -> Conversation {
     let mut conversation = Conversation::new(PROJECT_ROOT);
+    let effect = conversation.apply_event(initialized());
+    assert_eq!(effect, EventEffect::None);
+    assert_eq!(conversation.status(), SessionStatus::Ready);
+    conversation
+  }
+
+  #[test]
+  fn first_prompt_stays_visible_and_working_when_the_session_starts() {
+    let mut conversation = started();
+    assert!(conversation.items().is_empty());
+    conversation.begin_prompt("Hello");
     let effect = conversation.apply_event(AcpEvent::SessionStarted {
       session_id: "session".into(),
     });
     assert_eq!(effect, EventEffect::None);
+    assert_eq!(conversation.status(), SessionStatus::Working);
+    assert_eq!(
+      conversation.items(),
+      &[TranscriptItem::User("Hello".into())]
+    );
+  }
+
+  #[test]
+  fn load_clears_the_transcript_and_stays_busy_through_replay() {
+    let mut conversation = started();
+    conversation.apply_event(AcpEvent::AgentMessageChunk("old".into()));
+    conversation.begin_load();
+    assert!(conversation.items().is_empty());
+    assert_eq!(conversation.status(), SessionStatus::Loading);
+
+    conversation.apply_event(AcpEvent::UserMessageChunk("First".into()));
+    conversation.apply_event(AcpEvent::UserMessageChunk(" question".into()));
+    conversation.apply_event(AcpEvent::AgentMessageChunk("Answer".into()));
+    conversation.apply_event(AcpEvent::UserMessageChunk("Next".into()));
+    assert_eq!(conversation.status(), SessionStatus::Loading);
+    assert_eq!(conversation.request_stop(), EventEffect::None);
+    conversation.apply_event(AcpEvent::SessionLoaded {
+      session_id: "saved".into(),
+    });
     assert_eq!(conversation.status(), SessionStatus::Ready);
-    conversation
+    assert_eq!(
+      conversation.items(),
+      &[
+        TranscriptItem::User("First question".into()),
+        TranscriptItem::Agent("Answer".into()),
+        TranscriptItem::User("Next".into()),
+      ]
+    );
+  }
+
+  #[test]
+  fn failed_load_discards_partial_replay_and_recovers() {
+    let mut conversation = started();
+    conversation.begin_load();
+    conversation.apply_event(AcpEvent::UserMessageChunk("partial".into()));
+    conversation.apply_event(AcpEvent::Error("Load failed".into()));
+    assert_eq!(conversation.status(), SessionStatus::Ready);
+    assert_eq!(
+      conversation.items(),
+      &[TranscriptItem::Error("Load failed".into())]
+    );
+  }
+
+  #[test]
+  fn new_session_clears_on_success_and_refreshes_recent_sessions() {
+    let mut conversation = started();
+    conversation.apply_event(AcpEvent::AgentMessageChunk("old".into()));
+    conversation.begin_new_session();
+    assert_eq!(conversation.status(), SessionStatus::Clearing);
+    assert!(!conversation.items().is_empty());
+    let effect = conversation.apply_event(AcpEvent::SessionCleared);
+    assert_eq!(effect, EventEffect::RefreshSessions);
+    assert!(conversation.items().is_empty());
+    assert_eq!(conversation.status(), SessionStatus::Ready);
+    let page = (0..10)
+      .map(|id| plintel_acp::SessionSummary {
+        id: id.to_string().into(),
+        title: None,
+        updated_at: None,
+      })
+      .collect();
+    conversation.apply_event(AcpEvent::SessionsListed(page));
+    assert_eq!(conversation.sessions().len(), 8);
+    assert_eq!(conversation.sessions()[0].id, "0".into());
+    assert_eq!(conversation.sessions()[7].id, "7".into());
+  }
+
+  #[test]
+  fn failed_new_session_preserves_the_transcript() {
+    let mut conversation = started();
+    conversation.apply_event(AcpEvent::AgentMessageChunk("Answer".into()));
+    conversation.begin_new_session();
+    conversation.apply_event(AcpEvent::Error("Failed".into()));
+    assert_eq!(conversation.status(), SessionStatus::Ready);
+    assert_eq!(
+      conversation.items(),
+      &[
+        TranscriptItem::Agent("Answer".into()),
+        TranscriptItem::Error("Failed".into()),
+      ]
+    );
+  }
+
+  #[test]
+  fn failed_refresh_does_not_end_an_active_turn() {
+    let mut conversation = started();
+    conversation.begin_prompt("Work");
+    conversation.apply_event(AcpEvent::SessionListFailed);
+    assert_eq!(conversation.status(), SessionStatus::Working);
+    assert!(matches!(
+      conversation.items().last(),
+      Some(TranscriptItem::Notice(_))
+    ));
   }
 
   #[test]
@@ -997,7 +1176,7 @@ mod tests {
       stop_reason: StopReason::EndTurn,
     });
 
-    assert_eq!(effect, EventEffect::None);
+    assert_eq!(effect, EventEffect::RefreshSessions);
     assert_eq!(conversation.status(), SessionStatus::Ready);
   }
 
@@ -1248,11 +1427,7 @@ mod tests {
     let before = conversation.clone();
 
     for event in [
-      AcpEvent::Initialized {
-        agent_name: None,
-        agent_version: None,
-        auth_methods: Vec::new(),
-      },
+      initialized(),
       AcpEvent::AgentThoughtChunk("   ".into()),
       tool_call_update(
         "unknown",
@@ -1840,7 +2015,7 @@ mod tests {
       conversation.apply_event(AcpEvent::TurnEnded {
         stop_reason: StopReason::Cancelled,
       }),
-      EventEffect::None
+      EventEffect::RefreshSessions
     );
     assert_eq!(conversation.status(), SessionStatus::Ready);
     assert_eq!(
@@ -1896,6 +2071,9 @@ mod tests {
     conversation.restart();
 
     assert_eq!(conversation.status(), SessionStatus::Starting);
+    let effect = conversation.apply_event(initialized());
+    assert_eq!(effect, EventEffect::None);
+    assert_eq!(conversation.status(), SessionStatus::Ready);
     assert_eq!(
       conversation.items(),
       &[

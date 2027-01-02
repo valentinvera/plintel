@@ -31,7 +31,11 @@ pub fn resolve(bind: &str, port: u16, allow_all_interfaces: bool) -> io::Result<
   Ok(address)
 }
 
-fn tailscale_ip() -> io::Result<Ipv4Addr> {
+/// Resolve the local Tailscale IPv4 address from `tailscale ip -4`.
+///
+/// This runs a blocking subprocess, so call it from `spawn_blocking` when used
+/// inside an async context.
+pub fn tailscale_ip() -> io::Result<Ipv4Addr> {
   let output = Command::new("tailscale")
     .args(["ip", "-4"])
     .output()

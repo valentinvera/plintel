@@ -15,9 +15,12 @@ use plintel_agents::{
 use plintel_client::hosts::{
   HostStatus, SavedHost, SavedHosts, failure_message, host_status, probe,
 };
-use plintel_client::{HostAddress, PairingToken};
+use plintel_client::{
+  ClientError, HostAddress, PairingToken, is_absolute_path, project_error_message, projects_create,
+  projects_list, projects_open,
+};
 use plintel_core::agent_launch::{AgentLaunch, choose_agent, launchable_agents};
-use plintel_core::protocol::ResponsePayload;
+use plintel_core::protocol::{ProjectInfo, ResponsePayload};
 use plintel_core::recent_projects::RecentProjects;
 use plintel_ui::components::button::{Button, ButtonSize, ButtonVariant};
 use plintel_ui::components::dialog::{
@@ -120,6 +123,22 @@ struct BrowserLogin {
   task: Task<()>,
 }
 
+/// The recent-projects list for one online host, split into display states.
+#[derive(Clone, Debug, PartialEq)]
+enum ProjectsState {
+  Loading,
+  Loaded(Vec<ProjectInfo>),
+  Error(&'static str),
+}
+
+/// A remote project the user selected, shown as a placeholder until step 3d.
+#[derive(Clone, Debug)]
+struct RemoteSelection {
+  host_id: String,
+  host_name: String,
+  project: ProjectInfo,
+}
+
 impl BrowserLogin {
   fn cancel(&mut self) {
     if let Some(cancel) = self.cancel.take() {
@@ -177,6 +196,19 @@ pub(super) struct StartScreen {
   add_connecting: bool,
   remove_dialog: DialogHandle,
   remove_target: Option<String>,
+  host_projects: HashMap<String, ProjectsState>,
+  host_generations: HashMap<String, u64>,
+  selected_remote: Option<RemoteSelection>,
+  open_path_dialog: DialogHandle,
+  open_path_input: Entity<InputState>,
+  open_path_target: Option<String>,
+  open_error: Option<&'static str>,
+  open_connecting: bool,
+  new_project_dialog: DialogHandle,
+  new_project_input: Entity<InputState>,
+  new_project_target: Option<String>,
+  create_error: Option<&'static str>,
+  create_connecting: bool,
 }
 
 impl StartScreen {
@@ -258,6 +290,20 @@ impl StartScreen {
       add_connecting: false,
       remove_dialog: DialogHandle::new(false),
       remove_target: None,
+      host_projects: HashMap::new(),
+      host_generations: HashMap::new(),
+      selected_remote: None,
+      open_path_dialog: DialogHandle::new(false),
+      open_path_input: cx
+        .new(|cx| InputState::new(window, cx).placeholder("/absolute/path/on/host")),
+      open_path_target: None,
+      open_error: None,
+      open_connecting: false,
+      new_project_dialog: DialogHandle::new(false),
+      new_project_input: cx.new(|cx| InputState::new(window, cx).placeholder("project-name")),
+      new_project_target: None,
+      create_error: None,
+      create_connecting: false,
     }
   }
 
@@ -445,20 +491,99 @@ impl StartScreen {
 
   fn check_host(&mut self, host: SavedHost, cx: &mut Context<Self>) {
     let id = host.id().to_owned();
+    let generation = self.begin_check(&id);
     let address = host.address().clone();
     let token = host.token().clone();
     const TIMEOUT: Duration = Duration::from_secs(5);
-    let probe_task = cx.background_spawn(async move { probe(address, token, TIMEOUT) });
+
+    let probe_task = cx.background_spawn({
+      let address = address.clone();
+      let token = token.clone();
+      async move { probe(address, token, TIMEOUT) }
+    });
+
     let key = id.clone();
     let check = cx.spawn(async move |view, cx| {
       let result = probe_task.await;
+      let status = host_status(&result);
+      let online = status == HostStatus::Online;
       let _ = view.update(cx, |this, cx| {
+        if !this.is_current_host(&id, generation) {
+          return;
+        }
+        this.host_statuses.insert(id.clone(), status);
+        if online {
+          this
+            .host_projects
+            .insert(id.clone(), ProjectsState::Loading);
+        } else {
+          this.host_projects.remove(&id);
+          // Offline hosts have no project list to load, so the check is done.
+          this.host_checks.remove(&id);
+        }
+        cx.notify();
+      });
+      if !online {
+        return;
+      }
+      let list_task = cx.background_spawn({
+        let address = address.clone();
+        let token = token.clone();
+        async move { projects_list(address, token, TIMEOUT) }
+      });
+      let list = list_task.await;
+      let _ = view.update(cx, |this, cx| {
+        if !this.is_current_host(&id, generation) {
+          return;
+        }
+        this.host_projects.insert(id.clone(), projects_state(list));
+        // Remove only after the list is applied: dropping the stored task here
+        // is safe because the load has already finished.
         this.host_checks.remove(&id);
-        this.host_statuses.insert(id, host_status(&result));
         cx.notify();
       });
     });
     self.host_checks.insert(key, check);
+  }
+
+  /// Bumps and returns the current refresh epoch for a host. A background task
+  /// captures its epoch at start and only applies results while it is current.
+  fn begin_check(&mut self, id: &str) -> u64 {
+    let generation = self.host_generations.entry(id.to_owned()).or_insert(0);
+    *generation += 1;
+    *generation
+  }
+
+  fn is_current_host(&self, id: &str, generation: u64) -> bool {
+    self.host_generations.get(id) == Some(&generation)
+  }
+
+  fn load_host_projects(&mut self, host: SavedHost, cx: &mut Context<Self>) {
+    let id = host.id().to_owned();
+    let generation = self.begin_check(&id);
+    let address = host.address().clone();
+    let token = host.token().clone();
+    const TIMEOUT: Duration = Duration::from_secs(5);
+
+    self
+      .host_projects
+      .insert(id.clone(), ProjectsState::Loading);
+    cx.notify();
+
+    let task = cx.background_spawn(async move { projects_list(address, token, TIMEOUT) });
+    cx.spawn(async move |view, cx| {
+      let result = task.await;
+      let _ = view.update(cx, |this, cx| {
+        if !this.is_current_host(&id, generation) {
+          return;
+        }
+        this
+          .host_projects
+          .insert(id.clone(), projects_state(result));
+        cx.notify();
+      });
+    })
+    .detach();
   }
 
   fn open_add_host(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -597,6 +722,8 @@ impl StartScreen {
         this.hosts = Some(hosts);
         this.host_statuses.clear();
         this.host_checks.clear();
+        this.host_generations.clear();
+        this.host_projects.clear();
         this.check_hosts(cx);
         cx.notify();
       });
@@ -613,6 +740,13 @@ impl StartScreen {
     let Some(id) = self.remove_target.take() else {
       return;
     };
+    if self
+      .selected_remote
+      .as_ref()
+      .is_some_and(|s| s.host_id == id)
+    {
+      self.selected_remote = None;
+    }
     let mut next = match &self.hosts {
       Some(Ok(hosts)) => hosts.clone(),
       _ => SavedHosts::default(),
@@ -1014,7 +1148,7 @@ impl StartScreen {
       }
       Some(Ok(hosts)) => {
         for host in hosts.hosts() {
-          section = section.child(self.host_row(host, cx));
+          section = section.child(self.host_section(host, cx));
         }
         section
       }
@@ -1089,6 +1223,302 @@ impl StartScreen {
               })),
           ),
       )
+  }
+
+  fn host_section(&self, host: &SavedHost, cx: &Context<Self>) -> Stateful<Div> {
+    let mut section = self.host_row(host, cx);
+    if self.host_statuses.get(host.id()) == Some(&HostStatus::Online) {
+      section = section.child(self.host_projects_block(host, cx));
+    }
+    section
+  }
+
+  fn host_projects_block(&self, host: &SavedHost, cx: &Context<Self>) -> Div {
+    let id = host.id().to_owned();
+    let name = host.name().to_owned();
+
+    let open_id = id.clone();
+    let new_id = id.clone();
+
+    let toolbar = div()
+      .flex()
+      .flex_wrap()
+      .items_center()
+      .gap_2()
+      .child(
+        Button::new(format!("host-open-path-{id}"))
+          .variant(ButtonVariant::Outline)
+          .size(ButtonSize::Xs)
+          .label("Open path")
+          .on_click(cx.listener(move |this, _, window, cx| {
+            this.open_open_path_dialog(open_id.clone(), window, cx);
+          })),
+      )
+      .child(
+        Button::new(format!("host-new-project-{id}"))
+          .variant(ButtonVariant::Outline)
+          .size(ButtonSize::Xs)
+          .label("New project")
+          .on_click(cx.listener(move |this, _, window, cx| {
+            this.open_new_project_dialog(new_id.clone(), window, cx);
+          })),
+      );
+
+    let selection = self.selected_remote.as_ref().filter(|s| s.host_id == id);
+
+    let mut block = div().flex().flex_col().gap_1().pl_6().pb_2().child(toolbar);
+
+    block = match self.host_projects.get(&id) {
+      Some(ProjectsState::Loaded(projects)) if projects.is_empty() => block.child(self.status(
+        format!("host-projects-empty-{id}"),
+        "No recent projects on this host.",
+      )),
+      Some(ProjectsState::Loaded(projects)) => {
+        for project in projects {
+          let project = project.clone();
+          let selected = selection.is_some_and(|s| s.project.path == project.path);
+          let variant = if selected {
+            ButtonVariant::Secondary
+          } else {
+            ButtonVariant::Ghost
+          };
+          let path = project.path.clone();
+          let host_id = id.clone();
+          let host_name = name.clone();
+          block = block.child(
+            Button::new(format!("remote-project-{id}-{path}"))
+              .variant(variant)
+              .aria_label(format!("Select {} on {}", project.name, name))
+              .w_full()
+              .h_auto()
+              .py_1p5()
+              .justify_start()
+              .child(self.remote_project_label(&project))
+              .on_click(cx.listener(move |this, _, _, cx| {
+                this.select_remote_project(host_id.clone(), host_name.clone(), project.clone(), cx);
+              })),
+          );
+        }
+        block
+      }
+      Some(ProjectsState::Error(message)) => {
+        block.child(self.error(format!("host-projects-error-{id}"), *message))
+      }
+      _ => block.child(self.status(format!("host-projects-loading-{id}"), "Loading projects…")),
+    };
+
+    if let Some(selection) = selection {
+      block = block.child(self.remote_selection_note(selection));
+    }
+    block
+  }
+
+  fn remote_project_label(&self, project: &ProjectInfo) -> Div {
+    div()
+      .flex()
+      .flex_col()
+      .min_w_0()
+      .w_full()
+      .text_left()
+      .child(
+        div()
+          .truncate()
+          .font_weight(FontWeight::MEDIUM)
+          .child(project.name.clone()),
+      )
+      .child(
+        Tooltip::new(
+          format!("remote-path-{}", project.path),
+          project.path.clone(),
+        )
+        .child(self.detail(project.path.clone()).text_ellipsis_middle()),
+      )
+  }
+
+  fn remote_selection_note(&self, selection: &RemoteSelection) -> Stateful<Div> {
+    div()
+      .id(format!("remote-selection-{}", selection.host_id))
+      .role(Role::Status)
+      .aria_label(format!(
+        "{} on {}, selected",
+        selection.project.name, selection.host_name
+      ))
+      .flex()
+      .flex_col()
+      .gap_1()
+      .py_1()
+      .child(
+        div()
+          .font_weight(FontWeight::MEDIUM)
+          .child(selection.project.name.clone()),
+      )
+      .child(self.detail(format!("on {}", selection.host_name)))
+      .child(self.install_hint("Remote sessions arrive in the next update."))
+  }
+
+  fn select_remote_project(
+    &mut self,
+    host_id: String,
+    host_name: String,
+    project: ProjectInfo,
+    cx: &mut Context<Self>,
+  ) {
+    self.selected_remote = Some(RemoteSelection {
+      host_id,
+      host_name,
+      project,
+    });
+    cx.notify();
+  }
+
+  fn host_by_id(&self, id: &str) -> Option<&SavedHost> {
+    match &self.hosts {
+      Some(Ok(hosts)) => hosts.hosts().iter().find(|host| host.id() == id),
+      _ => None,
+    }
+  }
+
+  fn open_open_path_dialog(
+    &mut self,
+    host_id: String,
+    window: &mut Window,
+    cx: &mut Context<Self>,
+  ) {
+    self.open_path_target = Some(host_id);
+    self.open_error = None;
+    self.open_connecting = false;
+    self
+      .open_path_input
+      .update(cx, |input, cx| input.set_value("", window, cx));
+    self.open_path_dialog.open(window, cx);
+  }
+
+  fn submit_open_path(&mut self, cx: &mut Context<Self>) {
+    let Some(host_id) = self.open_path_target.clone() else {
+      return;
+    };
+    let Some(host) = self.host_by_id(&host_id).cloned() else {
+      return;
+    };
+    let path = self.open_path_input.read(cx).value().trim().to_owned();
+    if let Some(message) = invalid_project_path(&path) {
+      self.open_error = Some(message);
+      cx.notify();
+      return;
+    }
+
+    self.open_connecting = true;
+    self.open_error = None;
+    cx.notify();
+
+    let address = host.address().clone();
+    let token = host.token().clone();
+    const TIMEOUT: Duration = Duration::from_secs(5);
+    let task = cx.background_spawn(async move { projects_open(address, token, TIMEOUT, &path) });
+    cx.spawn(async move |view, cx| {
+      let result = task.await;
+      let _ = view.update_in(cx, |this, window, cx| {
+        this.open_connecting = false;
+        match result {
+          Ok(ResponsePayload::ProjectOpened { project }) => {
+            this.selected_remote = Some(RemoteSelection {
+              host_id: host_id.clone(),
+              host_name: host.name().to_owned(),
+              project,
+            });
+            this.reset_open_path_dialog(window, cx);
+            this.open_path_dialog.close(window, cx);
+            this.load_host_projects(host.clone(), cx);
+          }
+          Ok(_) => {
+            this.open_error = Some("Unexpected response from host.");
+            cx.notify();
+          }
+          Err(error) => {
+            this.open_error = Some(project_error_message(&error));
+            cx.notify();
+          }
+        }
+      });
+    })
+    .detach();
+  }
+
+  fn reset_open_path_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    self.open_error = None;
+    self.open_connecting = false;
+    self
+      .open_path_input
+      .update(cx, |input, cx| input.set_value("", window, cx));
+  }
+
+  fn open_new_project_dialog(
+    &mut self,
+    host_id: String,
+    window: &mut Window,
+    cx: &mut Context<Self>,
+  ) {
+    self.new_project_target = Some(host_id);
+    self.create_error = None;
+    self.create_connecting = false;
+    self
+      .new_project_input
+      .update(cx, |input, cx| input.set_value("", window, cx));
+    self.new_project_dialog.open(window, cx);
+  }
+
+  fn submit_new_project(&mut self, cx: &mut Context<Self>) {
+    let Some(host_id) = self.new_project_target.clone() else {
+      return;
+    };
+    let Some(host) = self.host_by_id(&host_id).cloned() else {
+      return;
+    };
+    let name = self.new_project_input.read(cx).value().trim().to_owned();
+
+    self.create_connecting = true;
+    self.create_error = None;
+    cx.notify();
+
+    let address = host.address().clone();
+    let token = host.token().clone();
+    const TIMEOUT: Duration = Duration::from_secs(5);
+    let task = cx.background_spawn(async move { projects_create(address, token, TIMEOUT, &name) });
+    cx.spawn(async move |view, cx| {
+      let result = task.await;
+      let _ = view.update_in(cx, |this, window, cx| {
+        this.create_connecting = false;
+        match result {
+          Ok(ResponsePayload::ProjectCreated { project }) => {
+            this.selected_remote = Some(RemoteSelection {
+              host_id: host_id.clone(),
+              host_name: host.name().to_owned(),
+              project,
+            });
+            this.reset_new_project_dialog(window, cx);
+            this.new_project_dialog.close(window, cx);
+            this.load_host_projects(host.clone(), cx);
+          }
+          Ok(_) => {
+            this.create_error = Some("Unexpected response from host.");
+            cx.notify();
+          }
+          Err(error) => {
+            this.create_error = Some(project_error_message(&error));
+            cx.notify();
+          }
+        }
+      });
+    })
+    .detach();
+  }
+
+  fn reset_new_project_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    self.create_error = None;
+    self.create_connecting = false;
+    self
+      .new_project_input
+      .update(cx, |input, cx| input.set_value("", window, cx));
   }
 
   fn render_add_host_dialog(&self, window: &mut Window, cx: &mut Context<Self>) -> Dialog {
@@ -1188,6 +1618,112 @@ impl StartScreen {
     dialog("remove-host-dialog", &self.remove_dialog, popup, window, cx)
   }
 
+  fn render_open_path_dialog(&self, window: &mut Window, cx: &mut Context<Self>) -> Dialog {
+    let popup = dialog_popup("open-path-dialog-popup", "Open a project", cx)
+      .child(dialog_close("open-path-dialog-close", cx))
+      .child(
+        dialog_header(cx)
+          .child(dialog_title("open-path-dialog-title", cx).child("Open a project"))
+          .child(
+            dialog_description("open-path-dialog-description", cx)
+              .child("Open an existing project by its absolute path on this host."),
+          ),
+      )
+      .child(self.dialog_field(
+        "open-path-input",
+        "Path on this host",
+        &self.open_path_input,
+        "Absolute path on this host",
+      ))
+      .when_some(self.open_error, |popup, message| {
+        popup.child(self.error("open-path-error", message))
+      })
+      .child(
+        dialog_footer(cx)
+          .child(
+            Button::new("open-path-cancel")
+              .variant(ButtonVariant::Outline)
+              .label("Cancel")
+              .disabled(self.open_connecting)
+              .on_click(cx.listener(|this, _, window, cx| {
+                this.open_error = None;
+                this.open_path_dialog.close(window, cx);
+              })),
+          )
+          .child(
+            Button::new("open-path-submit")
+              .label(if self.open_connecting {
+                "Opening…"
+              } else {
+                "Open"
+              })
+              .disabled(self.open_connecting)
+              .on_click(cx.listener(|this, _, _, cx| this.submit_open_path(cx))),
+          ),
+      );
+
+    dialog(
+      "open-path-dialog",
+      &self.open_path_dialog,
+      popup,
+      window,
+      cx,
+    )
+  }
+
+  fn render_new_project_dialog(&self, window: &mut Window, cx: &mut Context<Self>) -> Dialog {
+    let popup = dialog_popup("new-project-dialog-popup", "New project", cx)
+      .child(dialog_close("new-project-dialog-close", cx))
+      .child(
+        dialog_header(cx)
+          .child(dialog_title("new-project-dialog-title", cx).child("New project"))
+          .child(
+            dialog_description("new-project-dialog-description", cx)
+              .child("Create a new project under this host’s projects folder."),
+          ),
+      )
+      .child(self.dialog_field(
+        "new-project-name-input",
+        "Name",
+        &self.new_project_input,
+        "Project name",
+      ))
+      .when_some(self.create_error, |popup, message| {
+        popup.child(self.error("new-project-error", message))
+      })
+      .child(
+        dialog_footer(cx)
+          .child(
+            Button::new("new-project-cancel")
+              .variant(ButtonVariant::Outline)
+              .label("Cancel")
+              .disabled(self.create_connecting)
+              .on_click(cx.listener(|this, _, window, cx| {
+                this.create_error = None;
+                this.new_project_dialog.close(window, cx);
+              })),
+          )
+          .child(
+            Button::new("new-project-submit")
+              .label(if self.create_connecting {
+                "Creating…"
+              } else {
+                "Create"
+              })
+              .disabled(self.create_connecting)
+              .on_click(cx.listener(|this, _, _, cx| this.submit_new_project(cx))),
+          ),
+      );
+
+    dialog(
+      "new-project-dialog",
+      &self.new_project_dialog,
+      popup,
+      window,
+      cx,
+    )
+  }
+
   fn dialog_field(
     &self,
     id: &'static str,
@@ -1273,6 +1809,24 @@ fn display_path(path: &Path, home: Option<&Path>) -> String {
   }
 }
 
+/// Maps a `projects_list` result to the display state for one host.
+fn projects_state(result: Result<ResponsePayload, ClientError>) -> ProjectsState {
+  match result {
+    Ok(ResponsePayload::ProjectsList { projects, .. }) => ProjectsState::Loaded(projects),
+    Ok(_) => ProjectsState::Error("Unexpected response from host."),
+    Err(error) => ProjectsState::Error(project_error_message(&error)),
+  }
+}
+
+/// Validates a user-entered path for a remote host before any request is made.
+fn invalid_project_path(path: &str) -> Option<&'static str> {
+  let path = path.trim();
+  if path.is_empty() || !is_absolute_path(path) {
+    return Some("Enter an absolute path to a folder on this host.");
+  }
+  None
+}
+
 fn needs_adapter(detection: &Detection) -> bool {
   matches!(
     detection,
@@ -1347,6 +1901,8 @@ impl Render for StartScreen {
       .child(scroll)
       .child(self.render_add_host_dialog(window, cx))
       .child(self.render_remove_dialog(window, cx))
+      .child(self.render_open_path_dialog(window, cx))
+      .child(self.render_new_project_dialog(window, cx))
   }
 }
 
@@ -1359,7 +1915,10 @@ mod tests {
   use plintel_agents::AgentKind::{ClaudeCode, Codex, OpenCode};
   use plintel_agents::{AdapterStatus, Detection, LoginStatus};
 
-  use super::{AdapterInstalls, AgentLogins, BrowserLogin, display_path, is_ready};
+  use super::{
+    AdapterInstalls, AgentLogins, BrowserLogin, ProjectsState, display_path, invalid_project_path,
+    is_ready, projects_state,
+  };
 
   fn pending_login() -> AgentLogins {
     let (cancel, _) = oneshot::channel();
@@ -1470,5 +2029,45 @@ mod tests {
     assert!(is_ready(&installed(AdapterStatus::Installed {
       path: "adapter".into()
     })));
+  }
+
+  #[test]
+  fn remote_path_validation_rejects_empty_or_relative_paths() {
+    const INVALID: Option<&str> = Some("Enter an absolute path to a folder on this host.");
+    assert_eq!(invalid_project_path(""), INVALID);
+    assert_eq!(invalid_project_path("   "), INVALID);
+    assert_eq!(invalid_project_path("relative/path"), INVALID);
+    assert_eq!(invalid_project_path("relative"), INVALID);
+    assert!(invalid_project_path("/projects/app").is_none());
+    assert!(invalid_project_path("C:\\work\\app").is_none());
+  }
+
+  #[test]
+  fn projects_state_maps_responses_and_errors() {
+    use plintel_client::ClientError;
+    use plintel_core::protocol::{ErrorCode, ProjectInfo, ResponsePayload};
+
+    let project = ProjectInfo {
+      path: "/projects/app".into(),
+      name: "app".into(),
+    };
+    assert_eq!(
+      projects_state(Ok(ResponsePayload::ProjectsList {
+        projects_dir: "/projects".into(),
+        projects: vec![project.clone()],
+      })),
+      ProjectsState::Loaded(vec![project])
+    );
+    assert_eq!(
+      projects_state(Ok(ResponsePayload::Pong)),
+      ProjectsState::Error("Unexpected response from host.")
+    );
+    assert_eq!(
+      projects_state(Err(ClientError::Host {
+        code: ErrorCode::AlreadyExists,
+        message: "boom".into(),
+      })),
+      ProjectsState::Error("A project with this name already exists.")
+    );
   }
 }

@@ -7,10 +7,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 const LIMIT: usize = 10;
 
-fn storage_path() -> io::Result<PathBuf> {
-  Ok(crate::config_dir()?.join("recent-projects"))
-}
-
 /// Up to ten distinct project folders. Loading and saving perform blocking I/O.
 #[derive(Clone, Default)]
 pub struct RecentProjects {
@@ -20,7 +16,12 @@ pub struct RecentProjects {
 impl RecentProjects {
   /// Reads the user's history, skipping invalid entries and unavailable folders.
   pub fn load() -> io::Result<Self> {
-    Self::load_from(&storage_path()?)
+    Self::load_in(&crate::config_dir()?)
+  }
+
+  /// Reads the history in the specified configuration directory.
+  pub fn load_in(dir: &Path) -> io::Result<Self> {
+    Self::load_from(&dir.join("recent-projects"))
   }
 
   fn load_from(file: &Path) -> io::Result<Self> {
@@ -63,7 +64,12 @@ impl RecentProjects {
 
   /// Replaces the user's history only after writing the complete list.
   pub fn save(&self) -> io::Result<()> {
-    self.save_to(&storage_path()?)
+    self.save_in(&crate::config_dir()?)
+  }
+
+  /// Replaces the history in the specified configuration directory.
+  pub fn save_in(&self, dir: &Path) -> io::Result<()> {
+    self.save_to(&dir.join("recent-projects"))
   }
 
   fn save_to(&self, file: &Path) -> io::Result<()> {
@@ -119,6 +125,22 @@ mod tests {
     fn drop(&mut self) {
       let _ = fs::remove_dir_all(&self.0);
     }
+  }
+
+  #[test]
+  fn histories_are_isolated_by_config_directory() {
+    let dir = TempDir::new();
+    let config = dir.0.join("plintel");
+    let project = dir.folder("project");
+    let mut recent = RecentProjects::load_in(&config).unwrap();
+    recent.add(project.clone()).unwrap();
+    recent.save_in(&config).unwrap();
+    assert!(dir.file().is_file());
+    assert_eq!(
+      RecentProjects::load_in(&config).unwrap().paths(),
+      &[project]
+    );
+    assert!(RecentProjects::load_in(&dir.0).unwrap().paths().is_empty());
   }
 
   #[test]

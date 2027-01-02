@@ -87,6 +87,17 @@ fn open_error(err: io::Error) -> ErrorCode {
   }
 }
 
+pub(super) fn project_dir(path: &Path) -> Result<PathBuf, ErrorCode> {
+  if !path.is_absolute() {
+    return Err(ErrorCode::InvalidPath);
+  }
+  let path = path.canonicalize().map_err(open_error)?;
+  if !path.metadata().map_err(open_error)?.is_dir() {
+    return Err(ErrorCode::NotADirectory);
+  }
+  Ok(path)
+}
+
 impl Host {
   pub(super) fn list_projects(&self) -> Result<ResponsePayload, ErrorCode> {
     let recent = RecentProjects::load_in(&self.dir).map_err(|_| ErrorCode::Internal)?;
@@ -97,13 +108,7 @@ impl Host {
   }
 
   pub(super) fn open_project(&self, path: &Path) -> Result<ResponsePayload, ErrorCode> {
-    if !path.is_absolute() {
-      return Err(ErrorCode::InvalidPath);
-    }
-    let path = path.canonicalize().map_err(open_error)?;
-    if !path.metadata().map_err(open_error)?.is_dir() {
-      return Err(ErrorCode::NotADirectory);
-    }
+    let path = project_dir(path)?;
     Ok(ResponsePayload::ProjectOpened {
       project: self.remember(path)?,
     })

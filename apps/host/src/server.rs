@@ -2,6 +2,7 @@
 
 mod agents;
 mod projects;
+mod sessions;
 
 use std::io;
 use std::path::PathBuf;
@@ -23,8 +24,11 @@ use plintel_core::protocol::{
 };
 use serde::{Deserialize, Serialize};
 use tokio::net::TcpListener;
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 use tokio::task::spawn_blocking;
+
+use sessions::{Command, ConnectionSubs, SessionManager};
+pub use sessions::{Launcher, ReplayLimits};
 
 use crate::{auth, config};
 
@@ -44,6 +48,7 @@ struct Host {
   projects_dir: PathBuf,
   recent_lock: Mutex<()>,
   scanner: Scanner,
+  sessions: Arc<SessionManager>,
   dir: PathBuf,
   id: String,
   name: String,
@@ -86,7 +91,30 @@ pub async fn serve_with_scanner(
   scanner: Scanner,
   shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> io::Result<()> {
+  serve_with_deps(
+    listener,
+    dir,
+    projects_dir,
+    scanner,
+    Arc::new(sessions::launch),
+    ReplayLimits::default(),
+    shutdown,
+  )
+  .await
+}
+
+/// Serve with injectable detection, ACP launch configuration and replay limits.
+pub async fn serve_with_deps(
+  listener: TcpListener,
+  dir: PathBuf,
+  projects_dir: Option<PathBuf>,
+  scanner: Scanner,
+  launcher: Launcher,
+  limits: ReplayLimits,
+  shutdown: impl Future<Output = ()> + Send + 'static,
+) -> io::Result<()> {
   let (stop, stopping) = watch::channel(());
+  let sessions = Arc::new(SessionManager::new(launcher, limits));
   let host = spawn_blocking(move || {
     let config = config::load_or_create(&dir)?;
     let projects_dir = projects::prepare_dir(projects_dir.or(config.projects_dir))?;
@@ -94,6 +122,7 @@ pub async fn serve_with_scanner(
       projects_dir,
       recent_lock: Mutex::new(()),
       scanner,
+      sessions,
       dir,
       id: config.host_id,
       name: config.host_name,
@@ -103,21 +132,25 @@ pub async fn serve_with_scanner(
   })
   .await??;
 
+  let sessions = Arc::clone(&host.sessions);
   let app = Router::new()
     .route("/health", get(health))
     .route("/ws", get(upgrade))
     .with_state(Arc::new(host));
 
   // Upgraded sockets run independently of Axum's HTTP shutdown.
-  let signal = stop.clone();
-  axum::serve(listener, app)
-    .with_graceful_shutdown(async move {
-      shutdown.await;
-      signal.send_replace(());
-    })
-    .await?;
-  let _ = tokio::time::timeout(Duration::from_secs(2), stop.closed()).await;
-  Ok(())
+  let mut http_stop = stop.subscribe();
+  let server = axum::serve(listener, app).with_graceful_shutdown(async move {
+    let _ = http_stop.changed().await;
+  });
+  let (result, ()) = tokio::join!(async { server.await }, async {
+    shutdown.await;
+    stop.send_replace(());
+    tokio::join!(sessions.shutdown_all(), async {
+      let _ = tokio::time::timeout(Duration::from_secs(2), stop.closed()).await;
+    });
+  });
+  result
 }
 
 async fn health(State(host): State<Arc<Host>>) -> Json<Health> {
@@ -158,7 +191,7 @@ async fn upgrade(
 
   match upgrade {
     Ok(ws) => ws
-      .max_message_size(64 * 1024)
+      .max_message_size(256 * 1024)
       .on_upgrade(move |socket| connection(socket, host)),
     Err(err) => err.into_response(),
   }
@@ -166,16 +199,38 @@ async fn upgrade(
 
 async fn connection(mut socket: WebSocket, host: Arc<Host>) {
   let mut shutdown = host.shutdown.clone();
+  let (events, mut event_rx) = mpsc::channel(256);
+  let (overflow, mut lagged) = mpsc::channel(1);
+  let mut subs = ConnectionSubs::new(events, overflow);
+
+  // Shutdown and backpressure must also interrupt a blocked replay or socket write.
+  tokio::select! {
+    _ = shutdown.changed() => {}
+    _ = lagged.recv() => {}
+    _ = multiplex(&mut socket, &host, &mut subs, &mut event_rx) => return,
+  }
+  drop(subs);
+  let _ = tokio::time::timeout(Duration::from_secs(1), socket.send(Message::Close(None))).await;
+}
+
+async fn multiplex(
+  socket: &mut WebSocket,
+  host: &Arc<Host>,
+  subs: &mut ConnectionSubs,
+  event_rx: &mut mpsc::Receiver<sessions::LiveEvent>,
+) {
   loop {
     let message = tokio::select! {
-      _ = shutdown.changed() => {
-        let _ = socket.send(Message::Close(None)).await;
-        return;
+      Some((id, frame)) = event_rx.recv() => {
+        if subs.current(id, &frame) && send_frame(socket, &frame).await.is_err() {
+          return;
+        }
+        continue;
       }
       message = socket.recv() => message,
     };
     let response = match message {
-      Some(Ok(Message::Text(text))) => respond(&text, &host).await,
+      Some(Ok(Message::Text(text))) => respond(&text, host, subs).await,
       Some(Ok(Message::Binary(_))) => invalid_request(String::new()),
       Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
       Some(Ok(Message::Close(_))) => {
@@ -185,16 +240,26 @@ async fn connection(mut socket: WebSocket, host: Arc<Host>) {
       }
       Some(Err(_)) | None => return,
     };
-    let Ok(json) = serde_json::to_string(&response) else {
+    if send_frame(socket, &response).await.is_err() {
       return;
-    };
-    if socket.send(Message::Text(json.into())).await.is_err() {
-      return;
+    }
+    for frame in subs.replay.drain(..) {
+      if send_frame(socket, &frame).await.is_err() {
+        return;
+      }
     }
   }
 }
 
-async fn respond(text: &str, host: &Arc<Host>) -> ServerFrame {
+async fn send_frame(socket: &mut WebSocket, frame: &ServerFrame) -> Result<(), ()> {
+  let json = serde_json::to_string(frame).map_err(|_| ())?;
+  socket
+    .send(Message::Text(json.into()))
+    .await
+    .map_err(|_| ())
+}
+
+async fn respond(text: &str, host: &Arc<Host>, subs: &mut ConnectionSubs) -> ServerFrame {
   let Ok(ClientFrame::Request { id, payload }) = serde_json::from_str(text) else {
     #[derive(Deserialize)]
     struct RequestId {
@@ -205,7 +270,7 @@ async fn respond(text: &str, host: &Arc<Host>) -> ServerFrame {
       .unwrap_or_default();
     return invalid_request(id);
   };
-  let payload = match handle(Arc::clone(host), payload).await {
+  let payload = match handle(Arc::clone(host), payload, subs).await {
     Ok(payload) => payload,
     Err(code) => return request_error(id, code),
   };
@@ -217,8 +282,37 @@ async fn respond(text: &str, host: &Arc<Host>) -> ServerFrame {
   }
 }
 
-async fn handle(host: Arc<Host>, payload: RequestPayload) -> Result<ResponsePayload, ErrorCode> {
+async fn handle(
+  host: Arc<Host>,
+  payload: RequestPayload,
+  subs: &mut ConnectionSubs,
+) -> Result<ResponsePayload, ErrorCode> {
   let task = match payload {
+    RequestPayload::SessionStart { project, agent } => {
+      spawn_blocking(move || host.sessions.start(project, agent))
+    }
+    RequestPayload::SessionsActive => return Ok(host.sessions.active()),
+    RequestPayload::SessionSubscribe {
+      host_session_id,
+      after_seq,
+    } => return subs.subscribe(&host.sessions, host_session_id, after_seq),
+    RequestPayload::SessionUnsubscribe { host_session_id } => {
+      return subs.unsubscribe(&host.sessions, host_session_id);
+    }
+    RequestPayload::SessionPrompt {
+      host_session_id,
+      text,
+    } => {
+      return host
+        .sessions
+        .command(host_session_id, Command::Prompt(text));
+    }
+    RequestPayload::SessionCancel { host_session_id } => {
+      return host.sessions.command(host_session_id, Command::Cancel);
+    }
+    RequestPayload::SessionStop { host_session_id } => {
+      return host.sessions.command(host_session_id, Command::Stop);
+    }
     RequestPayload::Ping => return Ok(ResponsePayload::Pong),
     RequestPayload::Hello {
       protocol_version, ..
@@ -260,7 +354,10 @@ async fn handle(host: Arc<Host>, payload: RequestPayload) -> Result<ResponsePayl
 fn request_error(id: String, code: ErrorCode) -> ServerFrame {
   let message = match code {
     ErrorCode::UnsupportedProtocolVersion => "Unsupported protocol version",
-    ErrorCode::NotFound => "Project not found",
+    ErrorCode::NotFound => "Project or session not found",
+    ErrorCode::AgentUnavailable => "Agent unavailable",
+    ErrorCode::SessionClosed => "Session closed",
+    ErrorCode::Conflict => "Active session limit reached",
     ErrorCode::NotADirectory => "Project is not a directory",
     ErrorCode::AlreadyExists => "Project already exists",
     ErrorCode::InvalidName => "Invalid project name",

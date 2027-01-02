@@ -9,6 +9,7 @@ default:
 dev: dev-desktop
 
 dev-desktop:
+  cargo build --locked -p plintel-host
   cargo run --locked -p plintel-app --features desktop
 
 install:

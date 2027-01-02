@@ -382,10 +382,28 @@ impl Conversation {
 
   /// Remote permission selections stay provisional until the host resolves them.
   pub fn remote(project_root: impl Into<PathBuf>) -> Self {
-    Self {
-      transport: Transport::Connected,
-      ..Self::new(project_root)
+    let mut conversation = Self::new(project_root);
+    conversation.set_remote(true);
+    conversation
+  }
+
+  /// Install the actual transport before processing any events from a new backend.
+  pub fn set_remote(&mut self, remote: bool) {
+    let transport = if remote {
+      Transport::Connected
+    } else {
+      Transport::Local
+    };
+    if self.transport != transport {
+      self.sessions.clear();
+      self.remote_can_resume = false;
+      self.transport = transport;
     }
+  }
+
+  /// Host-backed sessions retain their exit state after the worker closes.
+  pub fn is_remote(&self) -> bool {
+    self.transport != Transport::Local
   }
 
   /// Represents a project opened without a launchable agent.
@@ -1686,6 +1704,31 @@ mod tests {
       EventEffect::RefreshSessions
     );
     assert_eq!(conversation.status(), SessionStatus::Ready);
+  }
+
+  #[test]
+  fn local_project_permissions_follow_the_installed_backend_across_restart() {
+    let mut conversation = Conversation::new(PROJECT_ROOT);
+    conversation.set_remote(true);
+    conversation.apply_event(initialized());
+    conversation.apply_event(request(42, "Write file"));
+    conversation.answer_permission(42, "allow".into());
+    assert_eq!(card(&conversation, 42).outcome, PermissionOutcome::Sending);
+    conversation.apply_backend_event(selected("deny"));
+    assert_eq!(
+      card(&conversation, 42).result_line().as_deref(),
+      Some("Write file: No")
+    );
+
+    conversation.restart();
+    conversation.set_remote(false);
+    conversation.apply_event(initialized());
+    conversation.apply_event(request(42, "Write file"));
+    conversation.answer_permission(42, "allow".into());
+    assert!(matches!(
+      card(&conversation, 42).outcome,
+      PermissionOutcome::Answered { .. }
+    ));
   }
 
   #[test]

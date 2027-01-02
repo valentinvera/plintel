@@ -1,6 +1,8 @@
 //! A project session exposes the same nonblocking commands and event stream on both transports.
 
 mod events;
+#[cfg(unix)]
+mod local_host;
 mod remote;
 
 use std::path::PathBuf;
@@ -14,7 +16,7 @@ use plintel_core::protocol::{
 };
 
 pub(crate) use events::permission_request;
-use remote::RemoteSession;
+use remote::{HostEndpoint, RemoteSession};
 
 /// Ordered agent output and host notifications for one desktop session.
 #[derive(Debug, Eq, PartialEq)]
@@ -73,6 +75,13 @@ impl SessionTarget {
   ) -> Result<(SessionBackend, EventStream), String> {
     match self {
       Self::Local(agent) => {
+        #[cfg(unix)]
+        if !local_host::direct_acp() {
+          match local_host::start(&project, agent.kind(), reattach) {
+            Ok((session, events)) => return Ok((SessionBackend::Remote(session), events)),
+            Err(reason) => tracing::warn!(reason, "local host unavailable, using direct ACP"),
+          }
+        }
         let name = agent.kind().display_name();
         let config = agent
           .config(project)
@@ -93,7 +102,8 @@ impl SessionTarget {
           .into_os_string()
           .into_string()
           .map_err(|_| "Invalid remote project path.")?;
-        let (session, events) = RemoteSession::start(&host_id, path, preferred_agent, reattach)?;
+        let host = HostEndpoint::saved(&host_id)?;
+        let (session, events) = RemoteSession::start(host, path, preferred_agent, reattach)?;
         Ok((SessionBackend::Remote(session), events))
       }
     }

@@ -61,13 +61,49 @@ fn session_error(error: ClientError) -> &'static str {
   }
 }
 
-fn connect(host: &SavedHost) -> Result<Client, ClientError> {
-  Client::connect_named(
-    host.address().clone(),
-    host.token().clone(),
-    Duration::from_secs(15),
-    "plintel-desktop",
-  )
+pub(super) enum HostEndpoint {
+  Saved(SavedHost),
+  #[cfg(unix)]
+  Local(super::local_host::LocalHost),
+}
+
+impl HostEndpoint {
+  pub(super) fn saved(id: &str) -> Result<Self, &'static str> {
+    SavedHosts::load()
+      .map_err(|_| "Couldn't read saved hosts.")?
+      .hosts()
+      .iter()
+      .find(|host| host.id() == id)
+      .cloned()
+      .map(Self::Saved)
+      .ok_or("This host is no longer saved.")
+  }
+
+  fn connect(&self) -> Result<Client, ClientError> {
+    match self {
+      Self::Saved(host) => Client::connect_named(
+        host.address().clone(),
+        host.token().clone(),
+        Duration::from_secs(15),
+        "plintel-desktop",
+      ),
+      #[cfg(unix)]
+      Self::Local(host) => host.connect(),
+    }
+  }
+
+  fn name(&self) -> &str {
+    match self {
+      Self::Saved(host) => host.name(),
+      #[cfg(unix)]
+      Self::Local(_) => "this computer",
+    }
+  }
+
+  // A local pick is explicit. Only saved hosts may substitute another agent.
+  fn accepts(&self, agent: WireKind, preferred: Option<AgentKind>) -> bool {
+    matches!(self, Self::Saved(_)) || Some(agent_kind(agent)) == preferred
+  }
 }
 
 // The host may return verbatim Windows paths even when the desktop runs on Unix.
@@ -137,30 +173,22 @@ pub struct RemoteSession {
 
 impl RemoteSession {
   pub(super) fn start(
-    host_id: &str,
+    host: HostEndpoint,
     project: String,
     preferred: Option<AgentKind>,
     reattach: bool,
   ) -> Result<(Self, EventStream), String> {
-    let hosts = SavedHosts::load().map_err(|_| "Couldn't read saved hosts.")?;
-    let host = hosts
-      .hosts()
-      .iter()
-      .find(|host| host.id() == host_id)
-      .ok_or("This host is no longer saved.")?;
-    let client = connect(host).map_err(session_error)?;
-    let ResponsePayload::AgentsList { agents } = client
+    let client = host.connect().map_err(session_error)?;
+    let ResponsePayload::AgentsList { mut agents } = client
       .request(RequestPayload::AgentsList)
       .map_err(session_error)?
     else {
       return Err("Expected an agent list from the host.".into());
     };
     let live = if reattach {
-      live_session(
-        active_sessions(&client).map_err(session_error)?,
-        &project,
-        preferred,
-      )
+      let mut sessions = active_sessions(&client).map_err(session_error)?;
+      sessions.retain(|session| host.accepts(session.agent, preferred));
+      live_session(sessions, &project, preferred)
     } else {
       None
     };
@@ -168,6 +196,7 @@ impl RemoteSession {
     let session = match live {
       Some(session) => session,
       None => {
+        agents.retain(|agent| host.accepts(agent.kind, preferred));
         let agent = choose_agent(&agents, preferred)
           .ok_or_else(|| format!("No available agent on {}.", host.name()))?;
         start_or_load(&client, project.clone(), agent, None).map_err(session_error)?
@@ -184,7 +213,7 @@ impl RemoteSession {
       active,
       project,
       agent,
-      host: host.clone(),
+      host,
       requests,
       events,
       generation: 0,
@@ -329,7 +358,7 @@ impl ActiveSession {
 /// transport thread continues to buffer wire events while a command is in flight.
 struct Worker {
   active: ActiveSession,
-  host: SavedHost,
+  host: HostEndpoint,
   project: String,
   agent: WireKind,
   requests: mpsc::Receiver<Command>,
@@ -631,7 +660,7 @@ impl Worker {
           Ok(_) => {}
         }
       }
-      let result = connect(&self.host).and_then(|client| {
+      let result = self.host.connect().and_then(|client| {
         Connection::subscribe(
           client,
           &self.active.id,

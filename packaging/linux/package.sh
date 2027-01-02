@@ -7,6 +7,7 @@ cd "$ROOT_DIR"
 
 DIST_DIR="$ROOT_DIR/target/dist"
 BINARY="$ROOT_DIR/target/release/plintel"
+HOST_BINARY="$ROOT_DIR/target/release/plintel-host"
 DESKTOP_FILE="$ROOT_DIR/packaging/linux/plintel.desktop"
 INSTALL_SCRIPT="$ROOT_DIR/packaging/linux/install.sh"
 LICENSE_NAME="THIRD-PARTY-LICENSES.txt"
@@ -36,6 +37,7 @@ build_appimage() {
 
   mkdir -p "$appdir/usr/bin" "$tools"
   install -m 0755 "$BINARY" "$appdir/usr/bin/plintel"
+  install -m 0755 "$HOST_BINARY" "$appdir/usr/bin/plintel-host"
   cat > "$appdir/AppRun" <<'EOF'
 #!/bin/sh
 exec "$APPDIR/usr/bin/plintel" "$@"
@@ -112,12 +114,14 @@ if [ ! -s "$LICENSE_FILE" ]; then
   fi
 fi
 
-if [ "${PLINTEL_SKIP_BUILD:-0}" = "1" ] && [ -f "$BINARY" ]; then
+if [ "${PLINTEL_SKIP_BUILD:-0}" = "1" ] && [ -f "$BINARY" ] && [ -f "$HOST_BINARY" ]; then
   :
 else
   cargo build --locked --release -p plintel-app --features desktop
+  cargo build --locked --release -p plintel-host
 fi
 [ -f "$BINARY" ] || die "release binary not found: $BINARY"
+[ -f "$HOST_BINARY" ] || die "release binary not found: $HOST_BINARY"
 
 STAGE_DIR=$(mktemp -d "${TMPDIR:-/tmp}/plintel-package.XXXXXX")
 cleanup() {
@@ -136,6 +140,7 @@ TARBALL="plintel-${VERSION}-${TAR_ARCH}-linux.tar.gz"
 TAR_STAGE="$STAGE_DIR/tar/$PACKAGE_NAME"
 mkdir -p "$TAR_STAGE"
 install -m 0755 "$BINARY" "$TAR_STAGE/plintel"
+install -m 0755 "$HOST_BINARY" "$TAR_STAGE/plintel-host"
 install -m 0644 "$DESKTOP_FILE" "$TAR_STAGE/plintel.desktop"
 if [ -s "$LICENSE_FILE" ]; then
   install -m 0644 "$LICENSE_FILE" "$TAR_STAGE/$LICENSE_NAME"
@@ -146,6 +151,7 @@ DEB_PACKAGE="plintel_${VERSION}_${DEB_ARCH}.deb"
 DEB_STAGE="$STAGE_DIR/deb"
 mkdir -p "$DEB_STAGE/DEBIAN" "$DEB_STAGE/usr/bin" "$DEB_STAGE/usr/share/applications"
 install -m 0755 "$BINARY" "$DEB_STAGE/usr/bin/plintel"
+install -m 0755 "$HOST_BINARY" "$DEB_STAGE/usr/bin/plintel-host"
 install -m 0644 "$DESKTOP_FILE" "$DEB_STAGE/usr/share/applications/plintel.desktop"
 if [ -s "$LICENSE_FILE" ]; then
   install -Dm 0644 "$LICENSE_FILE" "$DEB_STAGE/usr/share/doc/plintel/$LICENSE_NAME"

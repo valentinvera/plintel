@@ -7,11 +7,11 @@ use std::time::Duration;
 
 use futures::{SinkExt, StreamExt};
 use plintel_core::protocol::{AgentAdapter, AgentInfo, AgentKind, AgentLogin};
-use plintel_host::{server, status};
+use plintel_host::{config, server, status};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::{Error, Message, client::IntoClientRequest, http::Request};
@@ -605,4 +605,158 @@ fn serve_rejects_relative_or_unusable_projects_directories() {
         .contains("projects directory")
     );
   }
+}
+
+async fn connect_to(address: SocketAddr, token: &str) -> Socket {
+  let mut request = format!("ws://{address}/ws").into_client_request().unwrap();
+  request
+    .headers_mut()
+    .insert("Authorization", format!("Bearer {token}").parse().unwrap());
+  connect_async(request).await.unwrap().0
+}
+
+/// Bind two listeners up front, then run the shared server with the extra
+/// channel already closed, so no late listeners are expected.
+async fn start_shared(
+  dir: &TempDir,
+  listeners: Vec<TcpListener>,
+) -> (
+  Vec<SocketAddr>,
+  oneshot::Sender<()>,
+  JoinHandle<std::io::Result<()>>,
+) {
+  let (tx, rx) = mpsc::channel::<TcpListener>(1);
+  drop(tx);
+  let addresses = listeners
+    .iter()
+    .map(|listener| listener.local_addr().unwrap())
+    .collect();
+  let projects = dir.0.join("projects");
+  let (shutdown, signal) = oneshot::channel();
+  let task = tokio::spawn(server::serve_with_extra_listeners(
+    listeners,
+    rx,
+    dir.0.clone(),
+    Some(projects),
+    server::ServerOptions {
+      scanner: Arc::new(fake_agents),
+      ..server::ServerOptions::default()
+    },
+    async move {
+      let _ = signal.await;
+    },
+  ));
+  (addresses, shutdown, task)
+}
+
+#[tokio::test]
+async fn two_listeners_share_one_session_manager_and_shut_down_together() {
+  let dir = TempDir::new();
+  let token = config::pair(&dir.0, None, Some("Multi")).unwrap();
+  let a = TcpListener::bind("127.0.0.1:0").await.unwrap();
+  let b = TcpListener::bind("127.0.0.1:0").await.unwrap();
+  let (addresses, shutdown, task) = start_shared(&dir, vec![a, b]).await;
+
+  // Both listeners answer /health with the same shared host.
+  let health_a = status::status(addresses[0]).await.unwrap();
+  let health_b = status::status(addresses[1]).await.unwrap();
+  assert!(health_a.ok && health_b.ok);
+  assert_eq!(health_a.host_id, health_b.host_id);
+  assert_eq!(health_a.host_name, "Multi");
+  assert_eq!(health_b.host_name, "Multi");
+
+  // A project created through listener A is immediately visible through B.
+  let mut sock_a = connect_to(addresses[0], &token).await;
+  let created = success(
+    &mut sock_a,
+    json!({"method":"projects_create","name":"shared"}),
+  )
+  .await;
+  let mut sock_b = connect_to(addresses[1], &token).await;
+  let list = success(&mut sock_b, json!({"method":"projects_list"})).await;
+  let projects = list["projects"].as_array().unwrap();
+  assert_eq!(projects.len(), 1);
+  assert_eq!(projects[0]["path"], created["project"]["path"]);
+
+  // Graceful shutdown closes both listeners.
+  shutdown.send(()).unwrap();
+  timeout(Duration::from_secs(5), task)
+    .await
+    .unwrap()
+    .unwrap()
+    .unwrap();
+  assert!(TcpStream::connect(addresses[0]).await.is_err());
+  assert!(TcpStream::connect(addresses[1]).await.is_err());
+}
+
+#[tokio::test]
+async fn late_listener_attaches_and_shares_state() {
+  let dir = TempDir::new();
+  let token = config::pair(&dir.0, None, None).unwrap();
+  let a = TcpListener::bind("127.0.0.1:0").await.unwrap();
+  let addr_a = a.local_addr().unwrap();
+
+  let (tx, rx) = mpsc::channel::<TcpListener>(1);
+  let projects = dir.0.join("projects");
+  let (shutdown, signal) = oneshot::channel();
+  let task = tokio::spawn(server::serve_with_extra_listeners(
+    vec![a],
+    rx,
+    dir.0.clone(),
+    Some(projects),
+    server::ServerOptions {
+      scanner: Arc::new(fake_agents),
+      ..server::ServerOptions::default()
+    },
+    async move {
+      let _ = signal.await;
+    },
+  ));
+
+  // The second listener arrives after the server is already running, the way
+  // Tailscale does when it comes up late.
+  tokio::time::sleep(Duration::from_millis(50)).await;
+  let b = TcpListener::bind("127.0.0.1:0").await.unwrap();
+  let addr_b = b.local_addr().unwrap();
+  tx.send(b).await.unwrap();
+
+  // Wait until the late listener actually serves /health.
+  let deadline = std::time::Instant::now() + Duration::from_secs(10);
+  let health_b = loop {
+    match status::status(addr_b).await {
+      Ok(health) => break health,
+      Err(_) => {
+        assert!(
+          std::time::Instant::now() < deadline,
+          "late listener never answered /health"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+      }
+    }
+  };
+  let health_a = status::status(addr_a).await.unwrap();
+  assert!(health_a.ok && health_b.ok);
+  assert_eq!(health_a.host_id, health_b.host_id);
+
+  // State is shared: a project created through A is visible through B.
+  let mut sock_a = connect_to(addr_a, &token).await;
+  let created = success(
+    &mut sock_a,
+    json!({"method":"projects_create","name":"late"}),
+  )
+  .await;
+  let mut sock_b = connect_to(addr_b, &token).await;
+  let list = success(&mut sock_b, json!({"method":"projects_list"})).await;
+  let projects = list["projects"].as_array().unwrap();
+  assert_eq!(projects.len(), 1);
+  assert_eq!(projects[0]["path"], created["project"]["path"]);
+
+  shutdown.send(()).unwrap();
+  timeout(Duration::from_secs(5), task)
+    .await
+    .unwrap()
+    .unwrap()
+    .unwrap();
+  assert!(TcpStream::connect(addr_a).await.is_err());
+  assert!(TcpStream::connect(addr_b).await.is_err());
 }

@@ -53,7 +53,7 @@ struct Host {
   id: String,
   name: String,
   started: Instant,
-  shutdown: watch::Receiver<()>,
+  shutdown: watch::Receiver<bool>,
 }
 
 impl Host {
@@ -157,6 +157,36 @@ pub async fn serve_with_options(
   options: ServerOptions,
   shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> io::Result<()> {
+  serve_many(vec![listener], None, dir, projects_dir, options, shutdown).await
+}
+
+/// Serve several bound sockets and any additional listeners that arrive on
+/// `extra`, all sharing one router, one session manager and one shutdown signal.
+pub async fn serve_with_extra_listeners(
+  listeners: Vec<TcpListener>,
+  extra: mpsc::Receiver<TcpListener>,
+  dir: PathBuf,
+  projects_dir: Option<PathBuf>,
+  options: ServerOptions,
+  shutdown: impl Future<Output = ()> + Send + 'static,
+) -> io::Result<()> {
+  serve_many(listeners, Some(extra), dir, projects_dir, options, shutdown).await
+}
+
+/// Core serve loop shared by `serve_with_options` and `serve_with_extra_listeners`.
+///
+/// `listeners` are bound up front. `extra`, when present, feeds listeners that
+/// arrive after startup (for example once Tailscale is up) and are attached to
+/// the same router and session manager. Every listener observes the same
+/// graceful-shutdown signal, so shutting the host down closes them all.
+async fn serve_many(
+  listeners: Vec<TcpListener>,
+  extra: Option<mpsc::Receiver<TcpListener>>,
+  dir: PathBuf,
+  projects_dir: Option<PathBuf>,
+  options: ServerOptions,
+  shutdown: impl Future<Output = ()> + Send + 'static,
+) -> io::Result<()> {
   if !(1..=tokio::sync::Semaphore::MAX_PERMITS).contains(&options.max_sessions) {
     return Err(io::Error::new(
       io::ErrorKind::InvalidInput,
@@ -164,7 +194,7 @@ pub async fn serve_with_options(
     ));
   }
   let scanner = options.scanner;
-  let (stop, stopping) = watch::channel(());
+  let (stop, stopping) = watch::channel(false);
   let sessions = Arc::new(SessionManager::new(
     options.launcher,
     options.replay,
@@ -194,18 +224,95 @@ pub async fn serve_with_options(
     .route("/ws", get(upgrade))
     .with_state(Arc::new(host));
 
-  // Upgraded sockets run independently of Axum's HTTP shutdown.
-  let mut http_stop = stop.subscribe();
-  let server = axum::serve(listener, app).with_graceful_shutdown(async move {
-    let _ = http_stop.changed().await;
+  let mut servers = tokio::task::JoinSet::new();
+  for listener in listeners {
+    servers.spawn(serve_listener(listener, app.clone(), stop.clone()));
+  }
+
+  // Attach late-arriving listeners (for example Tailscale coming up) in the
+  // background, stopping as soon as shutdown is requested.
+  let attach = extra.map(|incoming| {
+    let app = app.clone();
+    let stop = stop.clone();
+    tokio::spawn(attach_listeners(incoming, app, stop))
   });
-  let (result, ()) = tokio::join!(async { server.await }, async {
-    shutdown.await;
-    sessions.shutdown_all().await;
-    stop.send_replace(());
-    let _ = tokio::time::timeout(Duration::from_secs(2), stop.closed()).await;
-  });
+
+  // Wait for the external shutdown signal, then drain sessions and stop all
+  // listeners from accepting.
+  shutdown.await;
+  sessions.shutdown_all().await;
+  stop.send_replace(true);
+
+  // No new listeners will be attached after this point; await them all.
+  if let Some(attach) = attach {
+    let _ = attach.await;
+  }
+  let mut result = Ok(());
+  while let Some(joined) = servers.join_next().await {
+    result = first_error(result, joined);
+  }
   result
+}
+
+/// Serve one listener with graceful shutdown driven by the shared `stop` watch.
+///
+/// Checking the current value first means a listener attached after shutdown
+/// was signalled closes immediately instead of waiting for a change that never
+/// comes.
+fn serve_listener(
+  listener: TcpListener,
+  app: Router,
+  stop: watch::Sender<bool>,
+) -> impl Future<Output = io::Result<()>> + Send + 'static {
+  let mut http_stop = stop.subscribe();
+  async move {
+    axum::serve(listener, app)
+      .with_graceful_shutdown(async move {
+        while !*http_stop.borrow() {
+          if http_stop.changed().await.is_err() {
+            break;
+          }
+        }
+      })
+      .await
+  }
+}
+
+/// Attach listeners arriving on `incoming` until the channel closes or the
+/// shared shutdown signal fires, then await each attached listener.
+async fn attach_listeners(
+  mut incoming: mpsc::Receiver<TcpListener>,
+  app: Router,
+  stop: watch::Sender<bool>,
+) {
+  let mut late = tokio::task::JoinSet::new();
+  let mut stopping = stop.subscribe();
+  loop {
+    tokio::select! {
+      changed = stopping.changed() => {
+        if changed.is_err() || *stopping.borrow() {
+          break;
+        }
+      }
+      received = incoming.recv() => {
+        let Some(listener) = received else { break };
+        late.spawn(serve_listener(listener, app.clone(), stop.clone()));
+      }
+    }
+  }
+  while late.join_next().await.is_some() {}
+}
+
+/// Keep the first error seen while draining the serve tasks.
+fn first_error(
+  current: io::Result<()>,
+  joined: Result<io::Result<()>, tokio::task::JoinError>,
+) -> io::Result<()> {
+  match joined {
+    Ok(Ok(())) => current,
+    Ok(Err(err)) => current.and(Err(err)),
+    Err(err) => current.and(Err(io::Error::other(err))),
+  }
 }
 
 async fn health(State(host): State<Arc<Host>>) -> Json<Health> {

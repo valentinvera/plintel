@@ -20,6 +20,7 @@ Environment:
 
 Files installed:
   ~/.local/bin/plintel
+  ~/.local/bin/plintel-host
   ${XDG_DATA_HOME:-~/.local/share}/applications/plintel.desktop
 EOF
 }
@@ -69,6 +70,7 @@ esac
 
 BIN_DIR="$HOME/.local/bin"
 BIN_PATH="$BIN_DIR/plintel"
+HOST_BIN_PATH="$BIN_DIR/plintel-host"
 DATA_HOME="${XDG_DATA_HOME:-$HOME/.local/share}"
 APPS_DIR="$DATA_HOME/applications"
 DESKTOP_PATH="$APPS_DIR/plintel.desktop"
@@ -82,6 +84,7 @@ remove_installed_file() {
 
 if [ "$UNINSTALL" -eq 1 ]; then
   remove_installed_file "$BIN_PATH"
+  remove_installed_file "$HOST_BIN_PATH"
   remove_installed_file "$DESKTOP_PATH"
   exit 0
 fi
@@ -154,12 +157,15 @@ tar -xzf "$TARBALL_PATH" -C "$EXTRACT_DIR" || die "failed to extract $TARBALL_NA
 
 PACKAGE_DIR="$EXTRACT_DIR/${TARBALL_NAME%.tar.gz}"
 BIN_SOURCE="$PACKAGE_DIR/plintel"
+HOST_BIN_SOURCE="$PACKAGE_DIR/plintel-host"
 DESKTOP_SOURCE="$PACKAGE_DIR/plintel.desktop"
 [ -f "$BIN_SOURCE" ] || die "tarball is missing plintel"
+[ -f "$HOST_BIN_SOURCE" ] || die "tarball is missing plintel-host"
 [ -f "$DESKTOP_SOURCE" ] || die "tarball is missing plintel.desktop"
 
 mkdir -p "$BIN_DIR" "$APPS_DIR"
 install -m 0755 "$BIN_SOURCE" "$BIN_PATH"
+install -m 0755 "$HOST_BIN_SOURCE" "$HOST_BIN_PATH"
 install -m 0644 "$DESKTOP_SOURCE" "$DESKTOP_PATH"
 
 if command -v update-desktop-database >/dev/null 2>&1; then
@@ -167,6 +173,7 @@ if command -v update-desktop-database >/dev/null 2>&1; then
 fi
 
 printf 'Installed %s\n' "$BIN_PATH"
+printf 'Installed %s\n' "$HOST_BIN_PATH"
 printf 'Installed %s\n' "$DESKTOP_PATH"
 
 case ":$PATH:" in

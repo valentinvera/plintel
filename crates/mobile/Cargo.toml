@@ -1,0 +1,41 @@
+[package]
+name = "plintel-mobile"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+bindgen = ["uniffi/cli"]
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bin/uniffi_bindgen.rs"
+required-features = ["bindgen"]
+
+[lints.rust]
+# UniFFI proc-macro scaffolding expands FFI glue that uses unsafe.
+# No hand-written unsafe is permitted in this crate.
+unsafe_code = "allow"
+
+[lints.clippy]
+dbg_macro = "deny"
+
+[dependencies]
+plintel-client.workspace = true
+plintel-core.workspace = true
+uniffi = { workspace = true }
+
+[dev-dependencies]
+futures.workspace = true
+plintel-acp.workspace = true
+plintel-host = { path = "../../apps/host", features = ["test-support"] }
+serde_json.workspace = true
+tempfile = "=3.27.0"
+
+[[test]]
+name = "sessions"
+harness = false

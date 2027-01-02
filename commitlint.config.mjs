@@ -21,6 +21,7 @@ export default {
         "deps",
         "docs",
         "host",
+        "mobile",
         "repo",
         "tools",
         "ui",

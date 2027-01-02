@@ -16,7 +16,9 @@ use plintel_acp::{
 };
 use plintel_agents::AgentKind;
 use plintel_core::agent_launch::agent_name;
-use plintel_core::protocol::{PendingPermission, PermissionOutcome as Resolution};
+use plintel_core::protocol::{
+  ExitReason, PendingPermission, PermissionOutcome as Resolution, SessionState,
+};
 
 use crate::session_backend::{BackendEvent, permission_request};
 
@@ -354,6 +356,7 @@ enum Transport {
   Connected,
   Reconnecting,
   EndedOnHost,
+  Exited(ExitReason),
 }
 
 /// Retained conversation state for one project view.
@@ -364,6 +367,7 @@ pub struct Conversation {
   transport: Transport,
   items: Vec<TranscriptItem>,
   sessions: Vec<SessionSummary>,
+  remote_can_resume: bool,
   stop_requested: bool,
 }
 
@@ -402,10 +406,14 @@ impl Conversation {
   }
 
   pub fn status_label(&self, agent: Option<AgentKind>) -> String {
-    if self.transport == Transport::EndedOnHost {
-      return "Session ended on host".into();
+    match self.transport {
+      Transport::EndedOnHost => "Session ended on host".into(),
+      Transport::Exited(ExitReason::Idle) => "Session stopped after being idle.".into(),
+      Transport::Exited(ExitReason::Stopped) => "Session stopped.".into(),
+      Transport::Exited(ExitReason::Shutdown) => "Host shut down.".into(),
+      Transport::Exited(ExitReason::LoadFailed) => "Couldn't load that session.".into(),
+      _ => self.status().label(agent),
     }
-    self.status().label(agent)
   }
 
   /// Transcript entries in display order.
@@ -451,6 +459,8 @@ impl Conversation {
   pub fn restart(&mut self) {
     if self.transport != Transport::Local {
       self.transport = Transport::Connected;
+      self.remote_can_resume = false;
+      self.sessions.clear();
     }
     self.cancel_pending_permissions();
     self.end_streaming_thought();
@@ -564,6 +574,20 @@ impl Conversation {
           card.outcome = PermissionOutcome::Pending;
         }
       }
+      BackendEvent::ReplayState(state) => {
+        self.status = match state {
+          SessionState::Running => SessionStatus::Working,
+          SessionState::Ready => SessionStatus::Ready,
+          SessionState::Loading => SessionStatus::Loading,
+          SessionState::Starting => SessionStatus::Starting,
+          SessionState::Exited => SessionStatus::Exited,
+        };
+      }
+      BackendEvent::RemoteExited(reason) => {
+        self.transport = Transport::Exited(reason);
+        self.apply_event(AcpEvent::Exited);
+        self.status = SessionStatus::Exited;
+      }
       BackendEvent::SessionEndedOnHost => {
         self.transport = Transport::EndedOnHost;
         self.apply_event(AcpEvent::Exited);
@@ -630,9 +654,20 @@ impl Conversation {
   /// Applies one agent event to the transcript and status.
   pub fn apply_event(&mut self, event: AcpEvent) -> EventEffect {
     match event {
-      AcpEvent::Initialized { .. } => {
+      AcpEvent::Initialized {
+        can_load_sessions,
+        can_list_sessions,
+        ..
+      } => {
+        if self.transport != Transport::Local {
+          self.remote_can_resume = can_load_sessions && can_list_sessions;
+          self.sessions.clear();
+        }
         if self.status == SessionStatus::Starting {
           self.status = SessionStatus::Ready;
+          if self.remote_can_resume && self.items.is_empty() {
+            return EventEffect::RefreshSessions;
+          }
         }
         EventEffect::None
       }
@@ -646,10 +681,20 @@ impl Conversation {
       | AcpEvent::LoadFailed => EventEffect::None,
       AcpEvent::SessionCleared => {
         self.items.clear();
+        if self.transport != Transport::Local {
+          // A fresh remote session initializes a new agent before it can list.
+          self.sessions.clear();
+          self.remote_can_resume = false;
+          self.status = SessionStatus::Starting;
+          return EventEffect::None;
+        }
         self.status = SessionStatus::Ready;
         EventEffect::RefreshSessions
       }
       AcpEvent::SessionsListed(mut sessions) => {
+        if self.transport != Transport::Local && !self.remote_can_resume {
+          return EventEffect::None;
+        }
         sessions.truncate(8);
         self.sessions = sessions;
         EventEffect::None
@@ -797,7 +842,13 @@ impl Conversation {
         }
         self.status = SessionStatus::Ready;
         self.stop_requested = false;
-        EventEffect::RefreshSessions
+        // Remote listings launch a separate agent. The empty view requests
+        // its own fresh page on initialization, including after New session.
+        if self.transport == Transport::Local {
+          EventEffect::RefreshSessions
+        } else {
+          EventEffect::None
+        }
       }
       AcpEvent::AuthRequired { .. } => {
         self.cancel_pending_permissions();
@@ -1547,6 +1598,94 @@ mod tests {
       outcome: Resolution::Selected,
       option_id: Some(option.into()),
     }
+  }
+
+  #[test]
+  fn remote_exit_labels_survive_stream_close_and_reset_on_restart() {
+    use plintel_core::protocol::ExitReason;
+    for (reason, label) in [
+      (ExitReason::Stopped, "Session stopped."),
+      (ExitReason::Idle, "Session stopped after being idle."),
+      (ExitReason::Shutdown, "Host shut down."),
+      (ExitReason::LoadFailed, "Couldn't load that session."),
+      (ExitReason::AgentExited, "OpenCode stopped."),
+    ] {
+      let mut conversation = remote_permission();
+      conversation.apply_backend_event(BackendEvent::RemoteExited(reason));
+      conversation.apply_event(AcpEvent::Exited);
+      assert_eq!(conversation.status(), SessionStatus::Exited);
+      assert!(conversation.status().can_restart());
+      assert_eq!(conversation.status_label(Some(AgentKind::OpenCode)), label);
+      assert_eq!(
+        card(&conversation, 42).outcome,
+        PermissionOutcome::Cancelled
+      );
+      conversation.restart();
+      assert_eq!(
+        conversation.status_label(Some(AgentKind::OpenCode)),
+        "Starting OpenCode…"
+      );
+    }
+  }
+
+  #[test]
+  fn remote_recents_require_both_capabilities_and_load_before_ready() {
+    let init = |can_list_sessions, can_load_sessions| {
+      BackendEvent::Acp(AcpEvent::Initialized {
+        agent_name: None,
+        agent_version: None,
+        auth_methods: vec![],
+        can_load_sessions,
+        can_list_sessions,
+      })
+    };
+    let saved = plintel_acp::SessionSummary {
+      id: "saved".into(),
+      title: Some("Review".into()),
+      updated_at: None,
+    };
+    let listed = || BackendEvent::Acp(AcpEvent::SessionsListed(vec![saved.clone()]));
+    for (list, load) in [(false, false), (false, true), (true, false)] {
+      let mut conversation = Conversation::remote(PROJECT_ROOT);
+      assert_eq!(
+        conversation.apply_backend_event(init(list, load)),
+        EventEffect::None
+      );
+      conversation.apply_backend_event(listed());
+      assert!(conversation.sessions().is_empty());
+    }
+    let mut conversation = Conversation::remote(PROJECT_ROOT);
+    assert_eq!(
+      conversation.apply_backend_event(init(true, true)),
+      EventEffect::RefreshSessions
+    );
+    conversation.apply_backend_event(listed());
+    assert_eq!(conversation.sessions(), std::slice::from_ref(&saved));
+    conversation.begin_load();
+    assert_eq!(
+      conversation.apply_backend_event(init(true, true)),
+      EventEffect::None
+    );
+    conversation.apply_event(AcpEvent::UserMessageChunk("Question".into()));
+    assert_eq!(conversation.status(), SessionStatus::Loading);
+    conversation.apply_event(AcpEvent::SessionLoaded {
+      session_id: saved.id,
+    });
+    assert_eq!(conversation.status(), SessionStatus::Ready);
+    assert_eq!(
+      conversation.items(),
+      &[TranscriptItem::User("Question".into())]
+    );
+    conversation.begin_new_session();
+    assert_eq!(conversation.status(), SessionStatus::Clearing);
+    conversation.apply_event(AcpEvent::SessionCleared);
+    assert!(conversation.items().is_empty());
+    assert_eq!(conversation.status(), SessionStatus::Starting);
+    assert_eq!(
+      conversation.apply_backend_event(init(true, true)),
+      EventEffect::RefreshSessions
+    );
+    assert_eq!(conversation.status(), SessionStatus::Ready);
   }
 
   #[test]

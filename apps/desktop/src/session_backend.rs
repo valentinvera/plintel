@@ -9,7 +9,9 @@ use futures::{StreamExt, stream::BoxStream};
 use plintel_acp::{AcpClient, AcpEvent, PermissionAnswer, SessionId};
 use plintel_agents::AgentKind;
 use plintel_core::agent_launch::AgentLaunch;
-use plintel_core::protocol::{PendingPermission, PermissionOutcome as PermissionResolutionOutcome};
+use plintel_core::protocol::{
+  ExitReason, PendingPermission, PermissionOutcome as PermissionResolutionOutcome, SessionState,
+};
 
 pub(crate) use events::permission_request;
 use remote::RemoteSession;
@@ -35,6 +37,8 @@ pub enum BackendEvent {
   ReplayGap {
     pending_permissions: Vec<PendingPermission>,
   },
+  RemoteExited(ExitReason),
+  ReplayState(SessionState),
   SessionEndedOnHost,
 }
 
@@ -54,6 +58,19 @@ pub enum SessionTarget {
 impl SessionTarget {
   /// Blocks during launch. Only call this from a background thread.
   pub fn start(self, project: PathBuf) -> Result<(SessionBackend, EventStream), String> {
+    self.launch(project, true)
+  }
+
+  /// Explicit restart always asks the host for a fresh session.
+  pub fn restart(self, project: PathBuf) -> Result<(SessionBackend, EventStream), String> {
+    self.launch(project, false)
+  }
+
+  fn launch(
+    self,
+    project: PathBuf,
+    reattach: bool,
+  ) -> Result<(SessionBackend, EventStream), String> {
     match self {
       Self::Local(agent) => {
         let name = agent.kind().display_name();
@@ -76,7 +93,7 @@ impl SessionTarget {
           .into_os_string()
           .into_string()
           .map_err(|_| "Invalid remote project path.")?;
-        let (session, events) = RemoteSession::start(&host_id, path, preferred_agent)?;
+        let (session, events) = RemoteSession::start(&host_id, path, preferred_agent, reattach)?;
         Ok((SessionBackend::Remote(session), events))
       }
     }
@@ -120,19 +137,18 @@ impl SessionBackend {
   pub fn list_sessions(&self) -> Result<(), String> {
     match self {
       Self::Local(client) => client.list_sessions().map_err(|error| error.to_string()),
-      // Conversation requests a refresh after every turn, even without list support.
-      Self::Remote(_) => Ok(()),
+      Self::Remote(session) => session.list_sessions(),
     }
   }
 
   pub fn switch_session(&self, target: Option<SessionId>) -> Result<(), String> {
-    let Self::Local(client) = self else {
-      return Err("Remote session switching is unavailable.".into());
-    };
-    match target {
-      Some(id) => client.load_session(id),
-      None => client.new_session(),
+    match self {
+      Self::Remote(session) => session.switch_session(target),
+      Self::Local(client) => match target {
+        Some(id) => client.load_session(id),
+        None => client.new_session(),
+      }
+      .map_err(|error| error.to_string()),
     }
-    .map_err(|error| error.to_string())
   }
 }

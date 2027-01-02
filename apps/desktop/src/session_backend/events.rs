@@ -123,6 +123,9 @@ pub(super) fn convert(
       outcome,
       option_id,
     })),
+    (Progress::Applied, EventPayload::Exited { reason }) => {
+      Ok(Some(BackendEvent::RemoteExited(reason)))
+    }
     (Progress::Applied, payload) => Ok(convert_acp(payload).map(BackendEvent::Acp)),
   }
 }
@@ -135,15 +138,19 @@ fn convert_acp(payload: EventPayload) -> Option<AcpEvent> {
     EventPayload::Initialized {
       agent_name,
       agent_version,
-      ..
+      can_load_sessions,
+      can_list_sessions,
     } => AcpEvent::Initialized {
       agent_name,
       agent_version,
       auth_methods: Vec::new(),
-      can_load_sessions: false,
-      can_list_sessions: false,
+      can_load_sessions,
+      can_list_sessions,
     },
     EventPayload::SessionStarted { session_id } => AcpEvent::SessionStarted {
+      session_id: session_id.into(),
+    },
+    EventPayload::SessionLoaded { session_id } => AcpEvent::SessionLoaded {
       session_id: session_id.into(),
     },
     EventPayload::UserMessageChunk { text } => AcpEvent::UserMessageChunk(text),
@@ -207,11 +214,10 @@ fn convert_acp(payload: EventPayload) -> Option<AcpEvent> {
     },
     EventPayload::AuthRequired { message } => AcpEvent::AuthRequired { message },
     EventPayload::Error { message } => AcpEvent::Error(message),
-    EventPayload::Exited { .. } => AcpEvent::Exited,
-    EventPayload::Heartbeat
+    EventPayload::Exited { .. }
+    | EventPayload::Heartbeat
     | EventPayload::PermissionResolved { .. }
-    | EventPayload::ReplayGap { .. }
-    | EventPayload::SessionLoaded { .. } => return None,
+    | EventPayload::ReplayGap { .. } => return None,
   })
 }
 
@@ -237,22 +243,26 @@ mod tests {
   }
 
   #[test]
-  fn initialization_hides_remote_history_capabilities() {
-    assert_eq!(
-      convert_acp(EventPayload::Initialized {
-        agent_name: Some("Agent".into()),
-        agent_version: Some("1.2".into()),
-        can_load_sessions: true,
-        can_list_sessions: true,
-      }),
-      Some(AcpEvent::Initialized {
-        agent_name: Some("Agent".into()),
-        agent_version: Some("1.2".into()),
-        auth_methods: vec![],
-        can_load_sessions: false,
-        can_list_sessions: false,
-      })
-    );
+  fn initialization_forwards_remote_history_capabilities() {
+    for (can_load_sessions, can_list_sessions) in
+      [(true, false), (false, true), (true, true), (false, false)]
+    {
+      assert_eq!(
+        convert_acp(EventPayload::Initialized {
+          agent_name: Some("Agent".into()),
+          agent_version: Some("1.2".into()),
+          can_load_sessions,
+          can_list_sessions,
+        }),
+        Some(AcpEvent::Initialized {
+          agent_name: Some("Agent".into()),
+          agent_version: Some("1.2".into()),
+          auth_methods: vec![],
+          can_load_sessions,
+          can_list_sessions,
+        })
+      );
+    }
     assert_eq!(
       convert_acp(EventPayload::SessionStarted {
         session_id: "agent-id".into()
@@ -434,8 +444,18 @@ mod tests {
       ExitReason::LoadFailed,
     ] {
       assert_eq!(
-        convert_acp(EventPayload::Exited { reason }),
-        Some(AcpEvent::Exited)
+        convert(
+          ServerFrame::Event {
+            host_session_id: Some("s".into()),
+            seq: 1,
+            payload: EventPayload::Exited { reason },
+          },
+          "s",
+          &mut SessionCursor::default(),
+          &mut vec![]
+        )
+        .unwrap(),
+        Some(BackendEvent::RemoteExited(reason))
       );
     }
   }
@@ -470,6 +490,18 @@ mod tests {
         3,
         EventPayload::SessionLoaded {
           session_id: "saved".into()
+        }
+      ),
+      Some(BackendEvent::Acp(AcpEvent::SessionLoaded {
+        session_id: "saved".into()
+      }))
+    );
+    assert_eq!(
+      map(
+        Some("previous"),
+        4,
+        EventPayload::Exited {
+          reason: ExitReason::Idle
         }
       ),
       None

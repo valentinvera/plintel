@@ -114,7 +114,7 @@ impl ProjectView {
       expanded_tool_diffs: HashSet::new(),
       _subscriptions: subscriptions,
     };
-    view.start_session(cx);
+    view.start_session(false, cx);
     cx.focus_view(&view.composer, window);
     view
   }
@@ -126,7 +126,7 @@ impl ProjectView {
     }
   }
 
-  fn start_session(&mut self, cx: &mut Context<Self>) {
+  fn start_session(&mut self, restart: bool, cx: &mut Context<Self>) {
     let Some(target) = self.target.clone() else {
       return;
     };
@@ -135,7 +135,13 @@ impl ProjectView {
 
     cx.spawn(async move |view, cx| {
       let started = cx
-        .background_spawn(async move { target.start(project) })
+        .background_spawn(async move {
+          if restart {
+            target.restart(project)
+          } else {
+            target.start(project)
+          }
+        })
         .await;
       let (client, mut stream) = match started {
         Ok(started) => started,
@@ -192,6 +198,7 @@ impl ProjectView {
               event,
               BackendEvent::Acp(AcpEvent::Error(_) | AcpEvent::Exited)
                 | BackendEvent::Reconnecting
+                | BackendEvent::RemoteExited(_)
                 | BackendEvent::SessionEndedOnHost
             ) {
               this.stopping = false;
@@ -266,7 +273,7 @@ impl ProjectView {
     window: &mut Window,
     cx: &mut Context<Self>,
   ) {
-    if self.conversation.status() != SessionStatus::Ready {
+    if self.stopping || self.conversation.status() != SessionStatus::Ready {
       return;
     }
     let Some(client) = &self.backend else {
@@ -345,7 +352,7 @@ impl ProjectView {
     self.conversation.restart();
     self.scroll.scroll_to_bottom();
     tracing::info!("restarting ACP session");
-    self.start_session(cx);
+    self.start_session(true, cx);
     cx.focus_view(&self.composer, window);
     cx.notify();
   }
@@ -557,13 +564,14 @@ impl ProjectView {
             )
           })
           .when(
-            host.is_none() && !self.conversation.items().is_empty(),
+            !self.conversation.items().is_empty()
+              && (host.is_none() || status == SessionStatus::Ready),
             |header| {
               header.child(
                 Button::new("new-session")
                   .variant(ButtonVariant::Outline)
                   .label("New session")
-                  .disabled(status != SessionStatus::Ready)
+                  .disabled(self.stopping || status != SessionStatus::Ready)
                   .on_click(
                     cx.listener(|this, _, window, cx| this.switch_session(None, window, cx)),
                   ),
@@ -935,7 +943,7 @@ impl ProjectView {
 
   fn render_recent_sessions(&self, cx: &mut Context<Self>) -> impl IntoElement {
     let now = SystemTime::now();
-    let disabled = self.conversation.status() != SessionStatus::Ready;
+    let disabled = self.stopping || self.conversation.status() != SessionStatus::Ready;
     let rows = self.conversation.sessions().iter().map(|session| {
       let id = session.id.clone();
       let title = session

@@ -8,7 +8,7 @@ Do not initialize Git, add, commit, push, or create or change remotes without ex
 
 ## Closed stack and code structure
 
-- One monorepo: a Cargo workspace with `apps/desktop`, `apps/host`, `crates/core`, `crates/ui`, `crates/agents`, `crates/acp`, and `crates/client`. **No Turborepo, pnpm, or npm as package managers.** Do not add lockfiles from other package managers.
+- One monorepo: a Cargo workspace with `apps/desktop`, `apps/host`, `crates/core`, `crates/ui`, `crates/agents`, `crates/acp`, `crates/client`, and `crates/mobile`. **No Turborepo, pnpm, or npm as package managers.** Do not add lockfiles from other package managers.
 - Rust **1.101.0**, 2024 edition; `gpui-kit = "=1.1.0"`, snapshot aligned by Kit. No Zed git GPUI and no mixing snapshots.
 - `apps/desktop` (`plintel-app`): desktop startup, main window, and all GPUI views; the binary remains `plintel`.
 - `apps/host` (`plintel-host`) runs the headless HTTP and WebSocket daemon and handles pairing and status. Only `apps/host` is authorized to use Tokio. Use the current-thread runtime.
@@ -17,6 +17,7 @@ Do not initialize Git, add, commit, push, or create or change remotes without ex
 - `crates/agents` (`plintel-agents`): headless agent detection only. No GPUI; blocking calls run off the GPUI main thread.
 - `crates/acp` (`plintel-acp`): headless ACP client over stdio; no GPUI; runs on its own thread.
 - `crates/client` (`plintel-client`): headless host protocol client, no GPUI, no Tokio, blocking I/O on a caller-owned thread.
+- `crates/mobile` (`plintel-mobile`): UniFFI core for Android. Rust owns host requests, streaming, reconnect, replay and transcript reduction. Call blocking methods off the UI thread. Android owns credential storage.
 - Never block the GPUI main thread. Do not simulate connections.
 - Downloads via public GitHub Releases, with no releases created. Windows 11 25H2+, Ubuntu 24.04+/Fedora 44+, x86_64; runtime support still to be verified. Windows signing later. No product license: all rights reserved.
 
@@ -68,6 +69,7 @@ Write code that is **accessible, performant, type-safe, and maintainable**. Focu
 
 - Format with rustfmt (2-space indent via `rustfmt.toml`); `just fmt-check` runs `cargo fmt --all -- --check`.
 - Clippy must pass with `-D warnings` (`just lint`, part of `just check`). Workspace lints forbid `unsafe_code` and deny `dbg_macro`; do not silence lints with `allow` without a stated reason.
+- Only `crates/mobile` sets `unsafe_code = "allow"` for UniFFI proc-macro scaffolding. No hand-written `unsafe` is permitted. Keep `dbg_macro` denied.
 - Use `--locked` for cargo commands and keep the exact `=x.y.z` pins in `Cargo.toml`.
 - Propagate errors with `?`; avoid `unwrap()`/`expect()` outside tests. Add an error crate such as `anyhow` only when code needs it.
 - Logging with `tracing`, redacted: never prompts or keys. Never block on network or SQLite inside GPUI render.
@@ -108,7 +110,7 @@ Write code that is **accessible, performant, type-safe, and maintainable**. Focu
   - Keep body and footer lines at 100 characters or less.
   - The subject explains **what**; the body explains **why**.
   - Mark breaking changes with `!` and a `BREAKING CHANGE:` footer.
-- Scopes: use the package/app name (`acp`, `agents`, `app`, `ci`, `client`, `core`, `deps`, `docs`, `host`, `repo`, `tools`, `ui`). Omit the scope for cross-cutting changes.
+- Scopes: use the package/app name (`acp`, `agents`, `app`, `ci`, `client`, `core`, `deps`, `docs`, `host`, `mobile`, `repo`, `tools`, `ui`). Omit the scope for cross-cutting changes.
 - Examples:
 
   ```text

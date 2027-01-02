@@ -3,8 +3,8 @@
 # 13/11/2026: allowed 0BSD and MPL-2.0 after reviewing the crates that needed them.
 # 0BSD (enum-iterator, enum-iterator-derive, via GPUI Kit) is more permissive than MIT.
 # MPL-2.0 is file-level copyleft on unmodified third-party crates: option-ext (directories),
-# cssparser/cssparser-macros/dtoa-short/selectors (dom_smoothie → sources), and dwrote
-# (Windows fonts). Distributing a binary requires MPL notices and the corresponding
+# cssparser/cssparser-macros/dtoa-short/selectors (dom_smoothie → sources), dwrote
+# (Windows fonts), and uniffi (mobile bindings). Distributing a binary requires MPL notices and the corresponding
 # third-party source (or a written offer) for those files. This is not a license for Plintel.
 [graph]
 targets = ["x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc"]

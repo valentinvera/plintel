@@ -1,5 +1,5 @@
 [workspace]
-members = ["apps/desktop", "apps/host", "crates/core", "crates/ui", "crates/agents", "crates/acp", "crates/client"]
+members = ["apps/desktop", "apps/host", "crates/core", "crates/ui", "crates/agents", "crates/acp", "crates/client", "crates/mobile"]
 resolver = "3"
 
 [workspace.package]
@@ -29,6 +29,7 @@ subtle = "=2.6.1"
 tokio = { version = "=1.55.1", features = ["macros", "net", "rt", "signal", "sync", "time"] }
 tokio-tungstenite = "=0.29.0"
 tungstenite = { version = "=0.29.0", default-features = false, features = ["handshake"] }
+uniffi = "=0.33.0"
 gpui-kit = "=1.1.0"
 ruxtui = "=0.4.1"
 gpuicn = "=0.18.3"

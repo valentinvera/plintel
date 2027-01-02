@@ -6,6 +6,7 @@
 mod address;
 mod cursor;
 pub mod hosts;
+pub mod projects;
 mod transport;
 
 use std::fmt;
@@ -20,6 +21,10 @@ pub use cursor::{Progress, SessionCursor};
 pub use hosts::{HostStatus, SavedHost, SavedHosts, failure_message, host_status, probe};
 use plintel_core::protocol::{
   ErrorCode, PROTOCOL_VERSION, RequestPayload, ResponsePayload, ServerFrame,
+};
+pub use projects::{
+  is_absolute_path, project_error_message, projects_create, projects_list, projects_open,
+  request_once,
 };
 
 #[derive(Debug, Eq, PartialEq)]

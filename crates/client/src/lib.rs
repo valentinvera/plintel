@@ -5,6 +5,7 @@
 
 mod address;
 mod cursor;
+pub mod hosts;
 mod transport;
 
 use std::fmt;
@@ -16,6 +17,7 @@ use std::time::{Duration, Instant};
 
 pub use address::{HostAddress, PairingToken};
 pub use cursor::{Progress, SessionCursor};
+pub use hosts::{HostStatus, SavedHost, SavedHosts, failure_message, host_status, probe};
 use plintel_core::protocol::{
   ErrorCode, PROTOCOL_VERSION, RequestPayload, ResponsePayload, ServerFrame,
 };

@@ -6696,6 +6696,7 @@ dependencies = [
  "gpui-kit",
  "plintel-acp",
  "plintel-agents",
+ "plintel-client",
  "plintel-core",
  "plintel-ui",
  "similar 3.3.0",
@@ -6708,10 +6709,13 @@ name = "plintel-client"
 version = "0.1.0"
 dependencies = [
  "futures",
+ "getrandom 0.4.4",
+ "hex",
  "log",
  "plintel-acp",
  "plintel-core",
  "plintel-host",
+ "serde",
  "serde_json",
  "tempfile",
  "tungstenite",

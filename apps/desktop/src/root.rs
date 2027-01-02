@@ -19,7 +19,7 @@ pub(super) struct RootView {
 
 impl RootView {
   pub(super) fn new(mode: ThemeMode, window: &mut Window, cx: &mut Context<Self>) -> Self {
-    let start = cx.new(|cx| StartScreen::new(mode, cx));
+    let start = cx.new(|cx| StartScreen::new(mode, window, cx));
     let start_subscription = cx.subscribe_in(&start, window, |this, _, event, window, cx| {
       let StartScreenEvent::OpenProject { path, agent } = event;
       this.open_project(path.clone(), agent.clone(), window, cx);

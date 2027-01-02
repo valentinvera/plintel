@@ -12,6 +12,13 @@ dev-desktop:
   cargo build --locked -p plintel-host
   cargo run --locked -p plintel-app --features desktop
 
+# Build the native library and Kotlin bindings for the emulator or a selected ABI.
+android-core abi="x86_64":
+  tools/build-android-core.sh --abi {{quote(abi)}}
+
+android-debug abi="x86_64": (android-core abi)
+  cd apps/android && ANDROID_HOME="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/Android/Sdk}}" ./gradlew testDebugUnitTest lintDebug assembleDebug
+
 install:
   bun install --frozen-lockfile
 

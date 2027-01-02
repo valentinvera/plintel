@@ -343,7 +343,8 @@ fn browse() {
   assert!(agents[0].launchable);
 
   assert!(client.active_sessions().unwrap().is_empty());
-  client.close();
+  client.disconnect();
+  assert_eq!(client.host_info(), Err(MobileError::AlreadyClosed));
 }
 
 fn streaming() {
@@ -387,7 +388,7 @@ fn streaming() {
     assert!(start.elapsed() < TIMEOUT, "session did not exit");
     thread::sleep(Duration::from_millis(10));
   }
-  client.close();
+  client.disconnect();
 }
 
 fn permission_race() {
@@ -429,8 +430,8 @@ fn permission_race() {
     )
   });
 
-  a.close();
-  b.close();
+  a.disconnect();
+  b.disconnect();
 }
 
 fn reconnect() {
@@ -488,7 +489,7 @@ fn reconnect() {
       .count()
       >= 2
   });
-  client.close();
+  client.disconnect();
 }
 
 fn reattach() {
@@ -534,8 +535,8 @@ fn reattach() {
       )
   });
 
-  a.close();
-  b.close();
+  a.disconnect();
+  b.disconnect();
 }
 
 fn saved_sessions() {
@@ -562,7 +563,7 @@ fn saved_sessions() {
     MobileTranscriptItem::UserMessage { text, .. } if text == "question"
   )));
   assert!(has_agent_text(&snapshot, "answer"));
-  client.close();
+  client.disconnect();
 }
 
 // --- TCP relay for reconnect scenarios ---

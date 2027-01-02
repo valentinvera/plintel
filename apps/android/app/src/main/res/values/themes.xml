@@ -1,0 +1,7 @@
+<resources>
+    <!-- Neutral, shadcn-styled theme. Material You dynamic color is disabled so
+         the shadcn neutral palette always applies. -->
+    <style name="Theme.Plintel" parent="android:Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">@color/background</item>
+    </style>
+</resources>

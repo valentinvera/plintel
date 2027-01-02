@@ -12,7 +12,7 @@ pub enum MobileError {
   },
   Unauthorized,
   Connect {
-    message: String,
+    detail: String,
   },
   Handshake,
   ProtocolMismatch,
@@ -21,11 +21,11 @@ pub enum MobileError {
   Timeout,
   Disconnected,
   Conflict {
-    message: String,
+    detail: String,
   },
   Host {
     code: MobileErrorCode,
-    message: String,
+    detail: String,
   },
   NoActiveSession,
   AlreadyClosed,
@@ -52,7 +52,7 @@ impl From<ClientError> for MobileError {
         ..
       } => Self::Unauthorized,
       ClientError::Connect(kind) => Self::Connect {
-        message: kind.to_string(),
+        detail: kind.to_string(),
       },
       ClientError::Handshake => Self::Handshake,
       ClientError::ProtocolMismatch => Self::ProtocolMismatch,
@@ -64,11 +64,11 @@ impl From<ClientError> for MobileError {
         code: ErrorCode::Conflict,
         message,
       } => Self::Conflict {
-        message: redact(message),
+        detail: redact(message),
       },
       ClientError::Host { code, message } => Self::Host {
         code: code.into(),
-        message: redact(message),
+        detail: redact(message),
       },
     }
   }
@@ -85,9 +85,7 @@ impl fmt::Display for MobileError {
     let message = match self {
       Self::InvalidAddress { reason } => reason,
       Self::Unauthorized => "Invalid pairing token",
-      Self::Connect { message } | Self::Conflict { message } | Self::Host { message, .. } => {
-        message
-      }
+      Self::Connect { detail } | Self::Conflict { detail } | Self::Host { detail, .. } => detail,
       Self::Handshake => "WebSocket handshake failed",
       Self::ProtocolMismatch => "Incompatible host protocol version",
       Self::InvalidFrame => "Invalid protocol frame",

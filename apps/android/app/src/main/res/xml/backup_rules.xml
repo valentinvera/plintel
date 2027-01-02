@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Host and pairing-token storage must never leave the device, even though
+     android:allowBackup is already false. -->
+<full-backup-content>
+    <exclude domain="sharedpref" path="plintel_hosts.xml" />
+</full-backup-content>

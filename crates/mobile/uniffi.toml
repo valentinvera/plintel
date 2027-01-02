@@ -1,0 +1,4 @@
+[bindings.kotlin]
+android = true
+# API 26 lacks java.lang.ref.Cleaner and Reference.reachabilityFence.
+java_8_compatible = true

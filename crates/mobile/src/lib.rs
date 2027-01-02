@@ -270,7 +270,7 @@ impl MobileClient {
       .find(|session| session.host_session_id == host_session_id)
       .ok_or(MobileError::Host {
         code: MobileErrorCode::NotFound,
-        message: "Session not found on this host".into(),
+        detail: "Session not found on this host".into(),
       })?;
     self.attach(session)
   }
@@ -373,9 +373,9 @@ impl MobileClient {
       Ok(ResponsePayload::SessionAccepted { .. }) => Ok(()),
       // Another device answered first. Record the loss without dropping the
       // winning choice if the resolution has already been broadcast.
-      Err(MobileError::Conflict { message }) => {
+      Err(error @ MobileError::Conflict { .. }) => {
         session.update(|transcript| vec![transcript.conflict(request_id)]);
-        Err(MobileError::Conflict { message })
+        Err(error)
       }
       Ok(_) => Err(MobileError::InvalidFrame),
       Err(error) => Err(error),
@@ -391,7 +391,7 @@ impl MobileClient {
     self.detach();
   }
 
-  pub fn close(&self) {
+  pub fn disconnect(&self) {
     self.closed.store(true, Ordering::Release);
     self.detach();
   }
@@ -399,8 +399,7 @@ impl MobileClient {
 
 impl Drop for MobileClient {
   fn drop(&mut self) {
-    self.closed.store(true, Ordering::Release);
-    self.detach();
+    self.disconnect();
   }
 }
 
@@ -429,13 +428,13 @@ mod tests {
 
     let error = MobileError::Host {
       code: MobileErrorCode::Unauthenticated,
-      message: "failed using plt_top_secret".into(),
+      detail: "failed using plt_top_secret".into(),
     };
     assert!(!format!("{error}").contains("plt_top_secret"));
     assert!(!format!("{error:?}").contains("plt_top_secret"));
 
     let conflict = MobileError::Conflict {
-      message: "lost to plt_top_secret".into(),
+      detail: "lost to plt_top_secret".into(),
     };
     assert!(!format!("{conflict}").contains("plt_top_secret"));
     assert!(!format!("{conflict:?}").contains("plt_top_secret"));

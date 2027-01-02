@@ -27,6 +27,29 @@ pub enum RequestPayload {
     name: String,
   },
   AgentsList,
+  SessionStart {
+    project: String,
+    agent: AgentKind,
+  },
+  SessionsActive,
+  SessionSubscribe {
+    host_session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    after_seq: Option<u64>,
+  },
+  SessionUnsubscribe {
+    host_session_id: String,
+  },
+  SessionPrompt {
+    host_session_id: String,
+    text: String,
+  },
+  SessionCancel {
+    host_session_id: String,
+  },
+  SessionStop {
+    host_session_id: String,
+  },
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -52,6 +75,55 @@ pub enum ServerFrame {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum EventPayload {
   Heartbeat,
+  Initialized {
+    agent_name: Option<String>,
+    agent_version: Option<String>,
+  },
+  SessionStarted {
+    session_id: String,
+  },
+  UserMessageChunk {
+    text: String,
+  },
+  AgentMessageChunk {
+    text: String,
+  },
+  AgentThoughtChunk {
+    text: String,
+  },
+  ToolCall {
+    id: String,
+    title: String,
+    kind: String,
+    status: String,
+    locations: Vec<String>,
+    command: Option<String>,
+    diffs: Vec<WireFileDiff>,
+  },
+  ToolCallUpdate {
+    id: String,
+    title: Option<String>,
+    kind: Option<String>,
+    status: Option<String>,
+    locations: Option<Vec<String>>,
+    command: Option<String>,
+    diffs: Option<Vec<WireFileDiff>>,
+  },
+  TurnEnded {
+    stop_reason: String,
+  },
+  AuthRequired {
+    message: String,
+  },
+  Error {
+    message: String,
+  },
+  Exited,
+  ReplayGap {
+    requested_after_seq: u64,
+    earliest_available_seq: u64,
+    latest_seq: u64,
+  },
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -85,6 +157,49 @@ pub enum ResponsePayload {
   AgentsList {
     agents: Vec<AgentInfo>,
   },
+  SessionStarted {
+    session: SessionInfo,
+  },
+  SessionsActive {
+    sessions: Vec<SessionInfo>,
+  },
+  SessionSubscribed {
+    host_session_id: String,
+    last_seq: u64,
+  },
+  SessionUnsubscribed {
+    host_session_id: String,
+  },
+  SessionAccepted {
+    host_session_id: String,
+  },
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionState {
+  Starting,
+  Ready,
+  Running,
+  Exited,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct SessionInfo {
+  pub host_session_id: String,
+  pub project: String,
+  pub agent: AgentKind,
+  pub status: SessionState,
+  pub last_seq: u64,
+  pub subscribers: usize,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct WireFileDiff {
+  pub path: String,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub old_text: Option<String>,
+  pub new_text: String,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -147,6 +262,9 @@ pub enum ErrorCode {
   AlreadyExists,
   InvalidName,
   InvalidPath,
+  AgentUnavailable,
+  SessionClosed,
+  Conflict,
 }
 
 #[cfg(test)]
@@ -164,6 +282,14 @@ mod tests {
       json!({"method": "projects_open", "path": "/projects/app"}),
       json!({"method": "projects_create", "name": "app"}),
       json!({"method": "agents_list"}),
+      json!({"method":"session_start","project":"/app","agent":"opencode"}),
+      json!({"method":"sessions_active"}),
+      json!({"method":"session_subscribe","host_session_id":"s"}),
+      json!({"method":"session_subscribe","host_session_id":"s","after_seq":3}),
+      json!({"method":"session_unsubscribe","host_session_id":"s"}),
+      json!({"method":"session_prompt","host_session_id":"s","text":"hello"}),
+      json!({"method":"session_cancel","host_session_id":"s"}),
+      json!({"method":"session_stop","host_session_id":"s"}),
     ] {
       let wire = json!({"kind": "request", "id": "1", "payload": payload});
       let frame: ClientFrame = serde_json::from_value(wire.clone()).unwrap();
@@ -197,16 +323,19 @@ mod tests {
   }
 
   #[test]
-  fn project_errors_round_trip() {
+  fn project_and_session_errors_round_trip() {
     for code in [
       "not_found",
       "not_a_directory",
       "already_exists",
       "invalid_name",
       "invalid_path",
+      "agent_unavailable",
+      "session_closed",
+      "conflict",
     ] {
       let wire = json!({"kind": "response", "id": "1", "ok": false,
-        "error": {"code": code, "message": "Project error"}});
+        "error": {"code": code, "message": "Request failed"}});
       let frame: ServerFrame = serde_json::from_value(wire.clone()).unwrap();
       assert_eq!(serde_json::to_value(frame).unwrap(), wire);
     }
@@ -226,6 +355,51 @@ mod tests {
       json!({"kind": "event", "seq": 1, "payload": {"type": "heartbeat"}}),
       json!({"kind": "event", "host_session_id": "s", "seq": 2, "payload": {"type": "heartbeat"}}),
     ] {
+      let frame: ServerFrame = serde_json::from_value(wire.clone()).unwrap();
+      assert_eq!(serde_json::to_value(frame).unwrap(), wire);
+    }
+  }
+
+  #[test]
+  fn session_responses_round_trip() {
+    let sessions = ["starting", "ready", "running", "exited"].map(|status| {
+      json!({
+        "host_session_id":"s","project":"/app","agent":"codex","status":status,
+        "last_seq":3,"subscribers":2
+      })
+    });
+    for payload in [
+      json!({"type":"session_started","session":sessions[0]}),
+      json!({"type":"sessions_active","sessions":sessions}),
+      json!({"type":"session_subscribed","host_session_id":"s","last_seq":3}),
+      json!({"type":"session_unsubscribed","host_session_id":"s"}),
+      json!({"type":"session_accepted","host_session_id":"s"}),
+    ] {
+      let wire = json!({"kind":"response","id":"1","ok":true,"payload":payload});
+      let frame: ServerFrame = serde_json::from_value(wire.clone()).unwrap();
+      assert_eq!(serde_json::to_value(frame).unwrap(), wire);
+    }
+  }
+
+  #[test]
+  fn session_events_round_trip() {
+    for payload in [
+      json!({"type":"initialized","agent_name":"agent","agent_version":null}),
+      json!({"type":"session_started","session_id":"acp"}),
+      json!({"type":"user_message_chunk","text":"question"}),
+      json!({"type":"agent_message_chunk","text":"answer"}),
+      json!({"type":"agent_thought_chunk","text":"thought"}),
+      json!({"type":"tool_call","id":"t","title":"Edit","kind":"edit","status":"in_progress",
+        "locations":["a"],"command":null,"diffs":[{"path":"a","new_text":"new"}]}),
+      json!({"type":"tool_call_update","id":"t","title":null,"kind":null,"status":"completed",
+        "locations":null,"command":"ls","diffs":[{"path":"a","old_text":"old","new_text":"new"}]}),
+      json!({"type":"turn_ended","stop_reason":"end_turn"}),
+      json!({"type":"auth_required","message":"login"}),
+      json!({"type":"error","message":"failed"}),
+      json!({"type":"exited"}),
+      json!({"type":"replay_gap","requested_after_seq":1,"earliest_available_seq":4,"latest_seq":8}),
+    ] {
+      let wire = json!({"kind":"event","host_session_id":"s","seq":4,"payload":payload});
       let frame: ServerFrame = serde_json::from_value(wire.clone()).unwrap();
       assert_eq!(serde_json::to_value(frame).unwrap(), wire);
     }

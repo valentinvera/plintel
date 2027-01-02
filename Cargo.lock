@@ -6723,6 +6723,7 @@ dependencies = [
  "futures",
  "getrandom 0.4.4",
  "hex",
+ "plintel-acp",
  "plintel-agents",
  "plintel-core",
  "serde",

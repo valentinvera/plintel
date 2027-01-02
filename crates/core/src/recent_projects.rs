@@ -1,6 +1,5 @@
 //! A most-recent-first list of project folders, stored as one absolute path per line.
 
-use std::env;
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -9,22 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 const LIMIT: usize = 10;
 
 fn storage_path() -> io::Result<PathBuf> {
-  #[cfg(windows)]
-  let directory = env::var_os("APPDATA")
-    .map(PathBuf::from)
-    .filter(|path| path.is_absolute())
-    .map(|path| path.join("Plintel"));
-
-  #[cfg(not(windows))]
-  let directory = env::var_os("XDG_CONFIG_HOME")
-    .map(PathBuf::from)
-    .filter(|path| path.is_absolute())
-    .or_else(|| env::home_dir().map(|home| home.join(".config")))
-    .map(|path| path.join("plintel"));
-
-  directory
-    .map(|dir| dir.join("recent-projects"))
-    .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "No configuration directory"))
+  Ok(crate::config_dir()?.join("recent-projects"))
 }
 
 /// Up to ten distinct project folders. Loading and saving perform blocking I/O.
@@ -107,6 +91,7 @@ impl RecentProjects {
 #[cfg(test)]
 mod tests {
   use super::*;
+  use std::env;
 
   struct TempDir(PathBuf);
 

@@ -27,6 +27,7 @@ required-features = ["desktop"]
 futures = { workspace = true, optional = true }
 plintel-acp = { workspace = true }
 plintel-agents = { workspace = true }
+plintel-core.workspace = true
 plintel-ui = { workspace = true }
 similar = { workspace = true }
 gpui-kit = { workspace = true, optional = true }

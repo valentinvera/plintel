@@ -12,8 +12,8 @@ use plintel_agents::{
   AdapterStatus, AgentKind, DetectEnv, Detection, LoginStatus, detect_all, find_bun,
   install_adapter, login_status, start_login,
 };
-use plintel_app::agent_launch::{AgentLaunch, choose_agent, launchable_agents};
-use plintel_app::recent_projects::RecentProjects;
+use plintel_core::agent_launch::{AgentLaunch, choose_agent, launchable_agents};
+use plintel_core::recent_projects::RecentProjects;
 use plintel_ui::components::button::{Button, ButtonSize, ButtonVariant};
 use plintel_ui::components::scroll_area::ScrollArea;
 use plintel_ui::components::tabs::{Tab, Tabs};

@@ -8,9 +8,11 @@ Do not initialize Git, add, commit, push, or create or change remotes without ex
 
 ## Closed stack and code structure
 
-- One monorepo: a Cargo workspace with `apps/desktop`, `crates/ui`, `crates/agents`, and `crates/acp`. **No Turborepo, pnpm, or npm as package managers.** Do not add lockfiles from other package managers.
+- One monorepo: a Cargo workspace with `apps/desktop`, `apps/host`, `crates/core`, `crates/ui`, `crates/agents`, and `crates/acp`. **No Turborepo, pnpm, or npm as package managers.** Do not add lockfiles from other package managers.
 - Rust **1.101.0**, 2024 edition; `gpui-kit = "=1.1.0"`, snapshot aligned by Kit. No Zed git GPUI and no mixing snapshots.
 - `apps/desktop` (`plintel-app`): desktop startup, main window, and all GPUI views; the binary remains `plintel`.
+- `apps/host` (`plintel-host`) runs the headless HTTP and WebSocket daemon and handles pairing and status. Only `apps/host` is authorized to use Tokio. Use the current-thread runtime.
+- `crates/core` (`plintel-core`) shares recent projects, agent launch configuration, and the wire protocol. Keep it independent of GPUI, Tokio, and Axum.
 - `crates/ui` (`plintel-ui`): the design system. shadcn/ui **Nova** style with the exact shadcn neutral tokens, the Geist font, and thin Plintel-API components that delegate to the four UI libraries. All GPUI code sits behind the `desktop` feature. Application code imports UI only from `plintel_ui`.
 - `crates/agents` (`plintel-agents`): headless agent detection only. No GPUI; blocking calls run off the GPUI main thread.
 - `crates/acp` (`plintel-acp`): headless ACP client over stdio; no GPUI; runs on its own thread.
@@ -105,7 +107,7 @@ Write code that is **accessible, performant, type-safe, and maintainable**. Focu
   - Keep body and footer lines at 100 characters or less.
   - The subject explains **what**; the body explains **why**.
   - Mark breaking changes with `!` and a `BREAKING CHANGE:` footer.
-- Scopes: use the package/app name (`app`, `ui`, `agents`, `acp`, `docs`, `repo`, `deps`, `ci`, `tools`). Omit the scope for cross-cutting changes.
+- Scopes: use the package/app name (`acp`, `agents`, `app`, `ci`, `core`, `deps`, `docs`, `host`, `repo`, `tools`, `ui`). Omit the scope for cross-cutting changes.
 - Examples:
 
   ```text

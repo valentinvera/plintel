@@ -10,11 +10,11 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use plintel_acp::{AcpClient, AcpEvent, PermissionAnswer, PermissionOptionId, SessionId};
 use plintel_agents::AgentKind;
-use plintel_app::agent_launch::{AgentLaunch, agent_name};
 use plintel_app::conversation::{
   Conversation, EventEffect, FileChange, PermissionCard, SessionStatus, ToolCallRow, ToolCallState,
   TranscriptItem, relative_time,
 };
+use plintel_core::agent_launch::{AgentLaunch, agent_name};
 use plintel_ui::components::button::{Button, ButtonSize, ButtonVariant};
 use plintel_ui::components::diff_view::DiffView;
 use plintel_ui::components::markdown::Markdown;

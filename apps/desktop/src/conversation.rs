@@ -15,8 +15,7 @@ use plintel_acp::{
   ToolCallId, ToolCallStatus, ToolKind,
 };
 use plintel_agents::AgentKind;
-
-use crate::agent_launch::agent_name;
+use plintel_core::agent_launch::agent_name;
 
 /// Lifecycle state of the agent session currently shown by the view.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]

@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 
 use gpui_kit::*;
-use plintel_app::agent_launch::AgentLaunch;
+use plintel_core::agent_launch::AgentLaunch;
 use plintel_ui::theme::ThemeMode;
 
 use crate::project_view::{ProjectView, ProjectViewEvent};

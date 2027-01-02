@@ -11,7 +11,19 @@ export default {
     "scope-enum": [
       WARNING,
       "always",
-      ["acp", "agents", "app", "ci", "deps", "docs", "repo", "tools", "ui"],
+      [
+        "acp",
+        "agents",
+        "app",
+        "ci",
+        "core",
+        "deps",
+        "docs",
+        "host",
+        "repo",
+        "tools",
+        "ui",
+      ],
     ],
     "subject-case": [ERROR, "always", "lower-case"],
     "type-enum": [

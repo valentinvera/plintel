@@ -1,0 +1,18 @@
+Plintel. Copyright (c) Valentín Vera. All rights reserved.
+This file lists the third-party licenses for software and fonts distributed with Plintel.
+
+The source code for files licensed under MPL-2.0 is available from the
+corresponding crate repository listed below or from us on request.
+{{#each licenses}}
+
+================================================================================
+{{{name}}} ({{{id}}})
+================================================================================
+
+Used by
+{{#each used_by}}
+  - {{{crate.name}}} {{{crate.version}}}  {{#if crate.repository}}{{{crate.repository}}}{{else}}https://crates.io/crates/{{{crate.name}}}/{{{crate.version}}}{{/if}}
+{{/each}}
+
+{{{text}}}
+{{/each}}

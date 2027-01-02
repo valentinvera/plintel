@@ -52,6 +52,8 @@ jobs:
       - name: Verify packages and licenses
         shell: bash
         run: |
+          test -x target/dist/install-host.sh
+          target/dist/install-host.sh --help >/dev/null
           name=THIRD-PARTY-LICENSES.txt
           licenses="target/dist/$name"
           grep -Fq 'gpui-kit ' "$licenses"

@@ -170,6 +170,7 @@ chmod 0644 "$DEB_STAGE/DEBIAN/control"
 dpkg-deb --root-owner-group --build "$DEB_STAGE" "$DIST_DIR/$DEB_PACKAGE"
 
 install -m 0755 "$INSTALL_SCRIPT" "$DIST_DIR/install.sh"
+install -m 0755 "$SCRIPT_DIR/install-host.sh" "$DIST_DIR/install-host.sh"
 
 if [ "${PLINTEL_APPIMAGE:-0}" = "1" ]; then
   build_appimage

@@ -44,6 +44,20 @@ pub enum RequestPayload {
     host_session_id: String,
     text: String,
   },
+  SessionRespondPermission {
+    host_session_id: String,
+    request_id: u64,
+    option: Option<String>,
+  },
+  SessionListSaved {
+    project: String,
+    agent: AgentKind,
+  },
+  SessionLoad {
+    project: String,
+    agent: AgentKind,
+    session_id: String,
+  },
   SessionCancel {
     host_session_id: String,
   },
@@ -78,9 +92,26 @@ pub enum EventPayload {
   Initialized {
     agent_name: Option<String>,
     agent_version: Option<String>,
+    can_load_sessions: bool,
+    can_list_sessions: bool,
   },
   SessionStarted {
     session_id: String,
+  },
+  SessionLoaded {
+    session_id: String,
+  },
+  PermissionRequested {
+    request_id: u64,
+    tool_call_id: String,
+    title: String,
+    options: Vec<PermissionOptionInfo>,
+    diffs: Vec<WireFileDiff>,
+  },
+  PermissionResolved {
+    request_id: u64,
+    outcome: PermissionOutcome,
+    option_id: Option<String>,
   },
   UserMessageChunk {
     text: String,
@@ -118,7 +149,9 @@ pub enum EventPayload {
   Error {
     message: String,
   },
-  Exited,
+  Exited {
+    reason: ExitReason,
+  },
   ReplayGap {
     requested_after_seq: u64,
     earliest_available_seq: u64,
@@ -166,6 +199,11 @@ pub enum ResponsePayload {
   SessionSubscribed {
     host_session_id: String,
     last_seq: u64,
+    /// Authoritative through last_seq even when replay has a gap.
+    pending_permissions: Vec<PendingPermission>,
+  },
+  SavedSessions {
+    sessions: Vec<SavedSession>,
   },
   SessionUnsubscribed {
     host_session_id: String,
@@ -179,6 +217,7 @@ pub enum ResponsePayload {
 #[serde(rename_all = "snake_case")]
 pub enum SessionState {
   Starting,
+  Loading,
   Ready,
   Running,
   Exited,
@@ -192,6 +231,49 @@ pub struct SessionInfo {
   pub status: SessionState,
   pub last_seq: u64,
   pub subscribers: usize,
+  pub session_id: Option<String>,
+  pub pending_permissions: usize,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct PermissionOptionInfo {
+  pub option_id: String,
+  pub name: String,
+  pub kind: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct PendingPermission {
+  pub request_id: u64,
+  pub tool_call_id: String,
+  pub title: String,
+  pub options: Vec<PermissionOptionInfo>,
+  pub diffs: Vec<WireFileDiff>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct SavedSession {
+  pub session_id: String,
+  pub title: Option<String>,
+  pub updated_at: Option<String>,
+  pub host_session_id: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PermissionOutcome {
+  Selected,
+  Cancelled,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExitReason {
+  Stopped,
+  Idle,
+  Shutdown,
+  AgentExited,
+  LoadFailed,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -265,6 +347,8 @@ pub enum ErrorCode {
   AgentUnavailable,
   SessionClosed,
   Conflict,
+  Unsupported,
+  Timeout,
 }
 
 #[cfg(test)]
@@ -288,6 +372,10 @@ mod tests {
       json!({"method":"session_subscribe","host_session_id":"s","after_seq":3}),
       json!({"method":"session_unsubscribe","host_session_id":"s"}),
       json!({"method":"session_prompt","host_session_id":"s","text":"hello"}),
+      json!({"method":"session_list_saved","project":"/app","agent":"opencode"}),
+      json!({"method":"session_load","project":"/app","agent":"codex","session_id":"acp"}),
+      json!({"method":"session_respond_permission","host_session_id":"s","request_id":0,"option":"a"}),
+      json!({"method":"session_respond_permission","host_session_id":"s","request_id":1,"option":null}),
       json!({"method":"session_cancel","host_session_id":"s"}),
       json!({"method":"session_stop","host_session_id":"s"}),
     ] {
@@ -333,6 +421,8 @@ mod tests {
       "agent_unavailable",
       "session_closed",
       "conflict",
+      "unsupported",
+      "timeout",
     ] {
       let wire = json!({"kind": "response", "id": "1", "ok": false,
         "error": {"code": code, "message": "Request failed"}});
@@ -362,16 +452,19 @@ mod tests {
 
   #[test]
   fn session_responses_round_trip() {
-    let sessions = ["starting", "ready", "running", "exited"].map(|status| {
+    let sessions = ["starting", "loading", "ready", "running", "exited"].map(|status| {
       json!({
         "host_session_id":"s","project":"/app","agent":"codex","status":status,
-        "last_seq":3,"subscribers":2
+        "last_seq":3,"subscribers":2,"session_id":null,"pending_permissions":1
       })
     });
     for payload in [
       json!({"type":"session_started","session":sessions[0]}),
       json!({"type":"sessions_active","sessions":sessions}),
-      json!({"type":"session_subscribed","host_session_id":"s","last_seq":3}),
+      json!({"type":"session_subscribed","host_session_id":"s","last_seq":3,
+        "pending_permissions":[permission()]}),
+      json!({"type":"saved_sessions","sessions":[{"session_id":"acp","title":null,
+        "updated_at":null,"host_session_id":"s"}]}),
       json!({"type":"session_unsubscribed","host_session_id":"s"}),
       json!({"type":"session_accepted","host_session_id":"s"}),
     ] {
@@ -381,10 +474,33 @@ mod tests {
     }
   }
 
+  fn permission() -> serde_json::Value {
+    json!({"request_id":0,"tool_call_id":"t","title":"Edit",
+      "options":[{"option_id":"a","name":"Yes","kind":"allow_once"}],
+      "diffs":[{"path":"a","new_text":"new"}]})
+  }
+
+  #[test]
+  fn omitted_option_declines() {
+    let request =
+      json!({"method":"session_respond_permission","host_session_id":"s","request_id":0});
+    assert!(matches!(
+      serde_json::from_value(request),
+      Ok(RequestPayload::SessionRespondPermission { option: None, .. })
+    ));
+  }
+
   #[test]
   fn session_events_round_trip() {
+    let mut requested = permission();
+    requested["type"] = json!("permission_requested");
     for payload in [
-      json!({"type":"initialized","agent_name":"agent","agent_version":null}),
+      requested,
+      json!({"type":"permission_resolved","request_id":0,"outcome":"selected","option_id":"a"}),
+      json!({"type":"permission_resolved","request_id":1,"outcome":"cancelled","option_id":null}),
+      json!({"type":"session_loaded","session_id":"acp"}),
+      json!({"type":"initialized","agent_name":"agent","agent_version":null,
+        "can_load_sessions":true,"can_list_sessions":false}),
       json!({"type":"session_started","session_id":"acp"}),
       json!({"type":"user_message_chunk","text":"question"}),
       json!({"type":"agent_message_chunk","text":"answer"}),
@@ -396,7 +512,11 @@ mod tests {
       json!({"type":"turn_ended","stop_reason":"end_turn"}),
       json!({"type":"auth_required","message":"login"}),
       json!({"type":"error","message":"failed"}),
-      json!({"type":"exited"}),
+      json!({"type":"exited","reason":"stopped"}),
+      json!({"type":"exited","reason":"idle"}),
+      json!({"type":"exited","reason":"shutdown"}),
+      json!({"type":"exited","reason":"agent_exited"}),
+      json!({"type":"exited","reason":"load_failed"}),
       json!({"type":"replay_gap","requested_after_seq":1,"earliest_available_seq":4,"latest_seq":8}),
     ] {
       let wire = json!({"kind":"event","host_session_id":"s","seq":4,"payload":payload});

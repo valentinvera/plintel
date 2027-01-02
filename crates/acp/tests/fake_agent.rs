@@ -96,16 +96,21 @@ fn assert_started(events: &mut EventStream, id: &'static str) {
 }
 
 fn ready(config: AcpConfig) -> (AcpClient, EventStream) {
+  let history = config.args.iter().any(|arg| arg == "--history");
   let (client, mut events) = AcpClient::start(config).unwrap();
   let init = next(&mut events);
   let AcpEvent::Initialized {
     agent_name,
     agent_version,
     auth_methods,
+    can_load_sessions,
+    can_list_sessions,
   } = init
   else {
     panic!("expected Initialized, got {init:?}");
   };
+  assert_eq!(can_load_sessions, history);
+  assert_eq!(can_list_sessions, history);
   assert_eq!(agent_name.as_deref(), Some("Fake"));
   assert_eq!(agent_version.as_deref(), Some("1.0"));
   assert_eq!(auth_methods[0].name(), "Log in");
@@ -201,6 +206,7 @@ fn session_history(lock: &File) {
     }
   );
   client.load_session("missing".into()).unwrap();
+  assert_eq!(next(&mut events), AcpEvent::LoadFailed);
   assert!(matches!(next(&mut events), AcpEvent::Error(_)));
   client.prompt("continue").unwrap();
   assert_eq!(
@@ -235,6 +241,7 @@ fn retry_session_creation(lock: &File) {
   config.args.push("--fail-first-new".into());
   let (client, mut events) = ready(config);
   client.prompt("first").unwrap();
+  assert_eq!(next(&mut events), AcpEvent::TurnFailed);
   assert!(matches!(next(&mut events), AcpEvent::Error(_)));
   client.prompt("continue").unwrap();
   assert_started(&mut events, "session");
@@ -258,6 +265,7 @@ fn cancel_session_creation(lock: &File) {
   client.prompt("second").unwrap();
   assert!(matches!(next(&mut events), AcpEvent::Error(message) if message.contains("in progress")));
   client.cancel().unwrap();
+  assert_eq!(next(&mut events), AcpEvent::PermissionsCancelled);
   assert_eq!(
     next(&mut events),
     AcpEvent::TurnEnded {
@@ -369,6 +377,7 @@ fn cancel_pending(lock: &File) {
   let (client, mut events) = start("cancel");
   assert_ne!(permission(&mut events), permission(&mut events));
   client.cancel().unwrap();
+  assert_eq!(next(&mut events), AcpEvent::PermissionsCancelled);
   assert_eq!(
     next(&mut events),
     AcpEvent::TurnEnded {
@@ -388,6 +397,7 @@ fn drop_pending(lock: &File) {
 
 fn auth_required(lock: &File) {
   let (client, mut events) = start("auth");
+  assert_eq!(next(&mut events), AcpEvent::TurnFailed);
   assert_eq!(
     next(&mut events),
     AcpEvent::AuthRequired {
@@ -424,6 +434,7 @@ fn exit_mid_prompt(lock: &File) {
   client
     .respond_permission(id, PermissionAnswer::Cancelled)
     .unwrap();
+  assert_eq!(next(&mut events), AcpEvent::PermissionsCancelled);
   assert!(
     matches!(next(&mut events), AcpEvent::Error(message) if !message.contains("private diagnostic"))
   );

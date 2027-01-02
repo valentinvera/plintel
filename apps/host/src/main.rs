@@ -1,6 +1,7 @@
 use std::io;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand};
 use plintel_host::{bind, config, server, status};
@@ -22,6 +23,12 @@ enum Command {
     /// Permit an unspecified address such as 0.0.0.0 or ::.
     #[arg(long)]
     allow_all_interfaces: bool,
+    /// Stop idle, unsubscribed sessions after this many minutes (0 disables).
+    #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u64).range(..=u64::MAX / 60))]
+    idle_timeout_minutes: u64,
+    /// Maximum number of active agent sessions.
+    #[arg(long, default_value_t = 8, value_parser = parse_max_sessions)]
+    max_sessions: usize,
     /// Absolute base directory for new projects (defaults to ~/projects).
     #[arg(long, value_name = "PATH")]
     projects_dir: Option<PathBuf>,
@@ -67,6 +74,8 @@ async fn run(command: Command) -> io::Result<()> {
     Command::Serve {
       address,
       allow_all_interfaces,
+      idle_timeout_minutes,
+      max_sessions,
       projects_dir,
       config_dir,
     } => {
@@ -75,7 +84,12 @@ async fn run(command: Command) -> io::Result<()> {
       let listener = TcpListener::bind(address)
         .await
         .map_err(|err| io::Error::new(err.kind(), format!("Cannot bind {address}: {err}")))?;
-      server::serve(listener, dir, projects_dir, shutdown()).await?;
+      let options = server::ServerOptions {
+        idle_timeout: Duration::from_secs(idle_timeout_minutes * 60),
+        max_sessions,
+        ..server::ServerOptions::default()
+      };
+      server::serve_with_options(listener, dir, projects_dir, options, shutdown()).await?;
     }
     Command::Pair {
       label,
@@ -118,5 +132,58 @@ async fn shutdown() {
 
   if let Err(err) = result {
     eprintln!("Cannot listen for shutdown signals: {err}");
+  }
+}
+
+fn parse_max_sessions(input: &str) -> Result<usize, String> {
+  let max = tokio::sync::Semaphore::MAX_PERMITS;
+  input
+    .parse::<usize>()
+    .ok()
+    .filter(|n| (1..=max).contains(n))
+    .ok_or_else(|| format!("expected a number from 1 to {max}"))
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn serve_limits() {
+    assert!(matches!(
+      Cli::try_parse_from(["host", "serve"]).unwrap().command,
+      Command::Serve {
+        idle_timeout_minutes: 30,
+        max_sessions: 8,
+        ..
+      }
+    ));
+    assert!(matches!(
+      Cli::try_parse_from([
+        "host",
+        "serve",
+        "--idle-timeout-minutes",
+        "0",
+        "--max-sessions",
+        "1"
+      ])
+      .unwrap()
+      .command,
+      Command::Serve {
+        idle_timeout_minutes: 0,
+        max_sessions: 1,
+        ..
+      }
+    ));
+    let max = tokio::sync::Semaphore::MAX_PERMITS;
+    assert!(Cli::try_parse_from(["host", "serve", "--max-sessions", &max.to_string()]).is_ok());
+    for (flag, value) in [
+      ("--max-sessions", "0"),
+      ("--max-sessions", &(max + 1).to_string()),
+      ("--idle-timeout-minutes", "-1"),
+      ("--idle-timeout-minutes", &u64::MAX.to_string()),
+    ] {
+      assert!(Cli::try_parse_from(["host", "serve", flag, value]).is_err());
+    }
   }
 }

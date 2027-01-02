@@ -2,8 +2,8 @@
 
 use std::path::PathBuf;
 
-use plintel_acp::{AcpEvent, FileDiff, StopReason, ToolCallStatus, ToolKind};
-use plintel_core::protocol::{EventPayload, WireFileDiff};
+use plintel_acp::{AcpEvent, FileDiff, PermissionOptionKind, StopReason, ToolCallStatus, ToolKind};
+use plintel_core::protocol::{EventPayload, PermissionOptionInfo, WireFileDiff};
 
 fn kind_name(kind: ToolKind) -> String {
   match kind {
@@ -68,10 +68,14 @@ pub(super) fn convert(event: AcpEvent) -> Option<EventPayload> {
     AcpEvent::Initialized {
       agent_name,
       agent_version,
+      can_load_sessions,
+      can_list_sessions,
       ..
     } => EventPayload::Initialized {
       agent_name,
       agent_version,
+      can_load_sessions,
+      can_list_sessions,
     },
     AcpEvent::SessionStarted { session_id } => EventPayload::SessionStarted {
       session_id: session_id.to_string(),
@@ -118,10 +122,41 @@ pub(super) fn convert(event: AcpEvent) -> Option<EventPayload> {
     },
     AcpEvent::AuthRequired { message } => EventPayload::AuthRequired { message },
     AcpEvent::Error(message) => EventPayload::Error { message },
-    AcpEvent::Exited => EventPayload::Exited,
-    AcpEvent::PermissionRequested { .. }
+    AcpEvent::PermissionRequested {
+      request_id,
+      tool_call_id,
+      title,
+      options,
+      diffs,
+    } => EventPayload::PermissionRequested {
+      request_id,
+      tool_call_id: tool_call_id.to_string(),
+      title,
+      options: options
+        .into_iter()
+        .map(|option| PermissionOptionInfo {
+          option_id: option.option_id.to_string(),
+          name: option.name,
+          kind: match option.kind {
+            PermissionOptionKind::AllowOnce => "allow_once",
+            PermissionOptionKind::AllowAlways => "allow_always",
+            PermissionOptionKind::RejectOnce => "reject_once",
+            PermissionOptionKind::RejectAlways => "reject_always",
+            _ => "unknown",
+          }
+          .into(),
+        })
+        .collect(),
+      diffs: file_diffs(diffs),
+    },
+    AcpEvent::SessionLoaded { session_id } => EventPayload::SessionLoaded {
+      session_id: session_id.to_string(),
+    },
+    AcpEvent::Exited
+    | AcpEvent::TurnFailed
+    | AcpEvent::LoadFailed
+    | AcpEvent::PermissionsCancelled
     | AcpEvent::SessionsListed(_)
-    | AcpEvent::SessionLoaded { .. }
     | AcpEvent::SessionCleared
     | AcpEvent::SessionListFailed => return None,
   })

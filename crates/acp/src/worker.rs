@@ -83,6 +83,7 @@ pub(super) async fn run(
     .await;
 
   if let Err(error) = result {
+    session.emit(AcpEvent::PermissionsCancelled);
     session.report(error);
   }
   tracing::info!("ACP agent exited");
@@ -137,6 +138,8 @@ impl Session {
       agent_name,
       agent_version,
       auth_methods: init.auth_methods,
+      can_load_sessions: init.agent_capabilities.load_session,
+      can_list_sessions: init.agent_capabilities.session_capabilities.list.is_some(),
     });
     Ok(init.agent_capabilities)
   }
@@ -227,6 +230,7 @@ impl Session {
         },
         result = loading => {
           if let Err(error) = result {
+            self.emit(AcpEvent::LoadFailed);
             self.report(error);
           }
         },
@@ -236,7 +240,10 @@ impl Session {
           match result {
             Ok(PromptResponse { stop_reason, .. }) => self.emit(AcpEvent::TurnEnded { stop_reason }),
             Err(error) if acp::is_incoming_transport_closed(&error) => return Err(error),
-            Err(error) => self.report(error),
+            Err(error) => {
+              self.emit(AcpEvent::TurnFailed);
+              self.report(error);
+            }
           }
         },
         _ = connection.incoming_closed().fuse() => return Ok(()),
@@ -272,6 +279,7 @@ impl Session {
           }
           Some(Command::Cancel) => {
             self.permissions().cancel_all()?;
+            self.emit(AcpEvent::PermissionsCancelled);
             // While session/new is pending there is no session to notify.
             // Drop the turn so its prompt cannot be sent after cancellation.
             if queued.take().is_some() || (!turn.is_terminated() && self.id().is_none()) {

@@ -42,7 +42,7 @@ pub struct Health {
   pub uptime_secs: u64,
 }
 
-type Scanner = Arc<dyn Fn() -> Vec<AgentInfo> + Send + Sync>;
+pub type Scanner = Arc<dyn Fn() -> Vec<AgentInfo> + Send + Sync>;
 
 struct Host {
   projects_dir: PathBuf,
@@ -113,8 +113,63 @@ pub async fn serve_with_deps(
   limits: ReplayLimits,
   shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> io::Result<()> {
+  serve_with_options(
+    listener,
+    dir,
+    projects_dir,
+    ServerOptions {
+      scanner,
+      launcher,
+      replay: limits,
+      ..ServerOptions::default()
+    },
+    shutdown,
+  )
+  .await
+}
+
+/// Host dependencies and limits. A zero idle timeout disables reaping.
+pub struct ServerOptions {
+  pub scanner: Scanner,
+  pub launcher: Launcher,
+  pub replay: ReplayLimits,
+  pub idle_timeout: Duration,
+  pub max_sessions: usize,
+}
+
+impl Default for ServerOptions {
+  fn default() -> Self {
+    Self {
+      scanner: Arc::new(agents::scan),
+      launcher: Arc::new(sessions::launch),
+      replay: ReplayLimits::default(),
+      idle_timeout: Duration::from_secs(30 * 60),
+      max_sessions: 8,
+    }
+  }
+}
+
+/// Serve with configurable session limits and injectable blocking operations.
+pub async fn serve_with_options(
+  listener: TcpListener,
+  dir: PathBuf,
+  projects_dir: Option<PathBuf>,
+  options: ServerOptions,
+  shutdown: impl Future<Output = ()> + Send + 'static,
+) -> io::Result<()> {
+  if !(1..=tokio::sync::Semaphore::MAX_PERMITS).contains(&options.max_sessions) {
+    return Err(io::Error::new(
+      io::ErrorKind::InvalidInput,
+      "Invalid session limit",
+    ));
+  }
+  let scanner = options.scanner;
   let (stop, stopping) = watch::channel(());
-  let sessions = Arc::new(SessionManager::new(launcher, limits));
+  let sessions = Arc::new(SessionManager::new(
+    options.launcher,
+    options.replay,
+    options.max_sessions,
+  ));
   let host = spawn_blocking(move || {
     let config = config::load_or_create(&dir)?;
     let projects_dir = projects::prepare_dir(projects_dir.or(config.projects_dir))?;
@@ -133,6 +188,7 @@ pub async fn serve_with_deps(
   .await??;
 
   let sessions = Arc::clone(&host.sessions);
+  sessions.start_reaper(options.idle_timeout);
   let app = Router::new()
     .route("/health", get(health))
     .route("/ws", get(upgrade))
@@ -145,10 +201,9 @@ pub async fn serve_with_deps(
   });
   let (result, ()) = tokio::join!(async { server.await }, async {
     shutdown.await;
+    sessions.shutdown_all().await;
     stop.send_replace(());
-    tokio::join!(sessions.shutdown_all(), async {
-      let _ = tokio::time::timeout(Duration::from_secs(2), stop.closed()).await;
-    });
+    let _ = tokio::time::timeout(Duration::from_secs(2), stop.closed()).await;
   });
   result
 }
@@ -205,7 +260,16 @@ async fn connection(mut socket: WebSocket, host: Arc<Host>) {
 
   // Shutdown and backpressure must also interrupt a blocked replay or socket write.
   tokio::select! {
-    _ = shutdown.changed() => {}
+    _ = shutdown.changed() => {
+      // Flush final permission resolutions and exit events to responsive peers.
+      let _ = tokio::time::timeout(Duration::from_millis(500), async {
+        while let Ok((id, frame)) = event_rx.try_recv() {
+          if subs.current(id, &frame) && send_frame(&mut socket, &frame).await.is_err() {
+            break;
+          }
+        }
+      }).await;
+    }
     _ = lagged.recv() => {}
     _ = multiplex(&mut socket, &host, &mut subs, &mut event_rx) => return,
   }
@@ -286,18 +350,37 @@ async fn handle(
   host: Arc<Host>,
   payload: RequestPayload,
   subs: &mut ConnectionSubs,
-) -> Result<ResponsePayload, ErrorCode> {
+) -> Result<ResponsePayload, RequestError> {
   let task = match payload {
     RequestPayload::SessionStart { project, agent } => {
-      spawn_blocking(move || host.sessions.start(project, agent))
+      return host.sessions.start(project, agent).await;
+    }
+    RequestPayload::SessionLoad {
+      project,
+      agent,
+      session_id,
+    } => {
+      return host.sessions.load(project, agent, session_id).await;
+    }
+    RequestPayload::SessionListSaved { project, agent } => {
+      return host.sessions.list_saved(project, agent).await;
+    }
+    RequestPayload::SessionRespondPermission {
+      host_session_id,
+      request_id,
+      option,
+    } => {
+      return host
+        .sessions
+        .command(host_session_id, Command::Respond(request_id, option));
     }
     RequestPayload::SessionsActive => return Ok(host.sessions.active()),
     RequestPayload::SessionSubscribe {
       host_session_id,
       after_seq,
-    } => return subs.subscribe(&host.sessions, host_session_id, after_seq),
+    } => return Ok(subs.subscribe(&host.sessions, host_session_id, after_seq)?),
     RequestPayload::SessionUnsubscribe { host_session_id } => {
-      return subs.unsubscribe(&host.sessions, host_session_id);
+      return Ok(subs.unsubscribe(&host.sessions, host_session_id)?);
     }
     RequestPayload::SessionPrompt {
       host_session_id,
@@ -317,7 +400,7 @@ async fn handle(
     RequestPayload::Hello {
       protocol_version, ..
     } if protocol_version != PROTOCOL_VERSION => {
-      return Err(ErrorCode::UnsupportedProtocolVersion);
+      return Err(ErrorCode::UnsupportedProtocolVersion.into());
     }
     RequestPayload::Hello { .. } => spawn_blocking(move || {
       Ok(ResponsePayload::Welcome {
@@ -348,22 +431,50 @@ async fn handle(
       })
     }),
   };
-  task.await.map_err(|_| ErrorCode::Internal)?
+  Ok(task.await.map_err(|_| ErrorCode::Internal)??)
 }
 
-fn request_error(id: String, code: ErrorCode) -> ServerFrame {
-  let message = match code {
+#[derive(Clone, Copy)]
+struct RequestError {
+  code: ErrorCode,
+  message: Option<&'static str>,
+}
+
+impl From<ErrorCode> for RequestError {
+  fn from(code: ErrorCode) -> Self {
+    Self {
+      code,
+      message: None,
+    }
+  }
+}
+
+impl RequestError {
+  fn conflict(message: &'static str) -> Self {
+    Self {
+      code: ErrorCode::Conflict,
+      message: Some(message),
+    }
+  }
+}
+
+fn request_error(id: String, error: RequestError) -> ServerFrame {
+  let code = error.code;
+  let message = error.message.unwrap_or(match code {
+    ErrorCode::Unsupported => "Agent does not support this operation",
+    ErrorCode::Timeout => "Agent operation timed out",
+    ErrorCode::InvalidRequest => "Invalid request",
     ErrorCode::UnsupportedProtocolVersion => "Unsupported protocol version",
-    ErrorCode::NotFound => "Project or session not found",
+    ErrorCode::NotFound => "Project, session or permission not found",
     ErrorCode::AgentUnavailable => "Agent unavailable",
     ErrorCode::SessionClosed => "Session closed",
-    ErrorCode::Conflict => "Active session limit reached",
+    ErrorCode::Conflict => "Request conflicts with session state",
     ErrorCode::NotADirectory => "Project is not a directory",
     ErrorCode::AlreadyExists => "Project already exists",
     ErrorCode::InvalidName => "Invalid project name",
     ErrorCode::InvalidPath => "Invalid project path",
     _ => "Internal host error",
-  };
+  });
   failure(id, code, message)
 }
 

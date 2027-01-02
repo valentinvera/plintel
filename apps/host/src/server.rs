@@ -1,8 +1,11 @@
 //! HTTP health endpoint and authenticated version 1 WebSocket service.
 
+mod agents;
+mod projects;
+
 use std::io;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use axum::extract::State;
@@ -15,12 +18,13 @@ use axum::routing::get;
 use axum::{Json, Router};
 use futures::SinkExt;
 use plintel_core::protocol::{
-  ClientFrame, ErrorCode, PROTOCOL_VERSION, ProtocolError, RequestPayload, ResponsePayload,
-  ServerFrame,
+  AgentInfo, ClientFrame, ErrorCode, PROTOCOL_VERSION, ProtocolError, RequestPayload,
+  ResponsePayload, ServerFrame,
 };
 use serde::{Deserialize, Serialize};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
+use tokio::task::spawn_blocking;
 
 use crate::{auth, config};
 
@@ -34,7 +38,12 @@ pub struct Health {
   pub uptime_secs: u64,
 }
 
+type Scanner = Arc<dyn Fn() -> Vec<AgentInfo> + Send + Sync>;
+
 struct Host {
+  projects_dir: PathBuf,
+  recent_lock: Mutex<()>,
+  scanner: Scanner,
   dir: PathBuf,
   id: String,
   name: String,
@@ -42,16 +51,49 @@ struct Host {
   shutdown: watch::Receiver<()>,
 }
 
+impl Host {
+  // Pairing can rename a running host, even on an existing connection.
+  fn current_name(&self) -> Result<String, ErrorCode> {
+    match config::read(&self.dir) {
+      Ok(config) if config.host_id == self.id => Ok(config.host_name),
+      _ => Err(ErrorCode::Internal),
+    }
+  }
+}
+
 /// Serve an already bound socket until shutdown is requested.
 pub async fn serve(
   listener: TcpListener,
   dir: PathBuf,
+  projects_dir: Option<PathBuf>,
+  shutdown: impl Future<Output = ()> + Send + 'static,
+) -> io::Result<()> {
+  serve_with_scanner(
+    listener,
+    dir,
+    projects_dir,
+    Arc::new(agents::scan),
+    shutdown,
+  )
+  .await
+}
+
+/// Serve with an injected blocking agent scanner.
+pub async fn serve_with_scanner(
+  listener: TcpListener,
+  dir: PathBuf,
+  projects_dir: Option<PathBuf>,
+  scanner: Scanner,
   shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> io::Result<()> {
   let (stop, stopping) = watch::channel(());
-  let host = tokio::task::spawn_blocking(move || {
+  let host = spawn_blocking(move || {
     let config = config::load_or_create(&dir)?;
+    let projects_dir = projects::prepare_dir(projects_dir.or(config.projects_dir))?;
     Ok::<_, io::Error>(Host {
+      projects_dir,
+      recent_lock: Mutex::new(()),
+      scanner,
       dir,
       id: config.host_id,
       name: config.host_name,
@@ -79,10 +121,15 @@ pub async fn serve(
 }
 
 async fn health(State(host): State<Arc<Host>>) -> Json<Health> {
+  let snapshot = Arc::clone(&host);
+  let host_name = match spawn_blocking(move || snapshot.current_name()).await {
+    Ok(Ok(name)) => name,
+    _ => host.name.clone(),
+  };
   Json(Health {
     ok: true,
     host_id: host.id.clone(),
-    host_name: host.name.clone(),
+    host_name,
     version: env!("CARGO_PKG_VERSION").into(),
     protocol_version: PROTOCOL_VERSION,
     uptime_secs: host.started.elapsed().as_secs(),
@@ -100,7 +147,7 @@ async fn upgrade(
 
   // Re-read the atomic snapshot so newly paired clients can connect immediately.
   let config_host = Arc::clone(&host);
-  let authorized = tokio::task::spawn_blocking(move || {
+  let authorized = spawn_blocking(move || {
     config::read(&config_host.dir)
       .is_ok_and(|config| config.host_id == config_host.id && auth::verify(&digest, &config.tokens))
   })
@@ -128,7 +175,7 @@ async fn connection(mut socket: WebSocket, host: Arc<Host>) {
       message = socket.recv() => message,
     };
     let response = match message {
-      Some(Ok(Message::Text(text))) => respond(&text, &host),
+      Some(Ok(Message::Text(text))) => respond(&text, &host).await,
       Some(Ok(Message::Binary(_))) => invalid_request(String::new()),
       Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
       Some(Ok(Message::Close(_))) => {
@@ -147,7 +194,7 @@ async fn connection(mut socket: WebSocket, host: Arc<Host>) {
   }
 }
 
-fn respond(text: &str, host: &Host) -> ServerFrame {
+async fn respond(text: &str, host: &Arc<Host>) -> ServerFrame {
   let Ok(ClientFrame::Request { id, payload }) = serde_json::from_str(text) else {
     #[derive(Deserialize)]
     struct RequestId {
@@ -158,23 +205,9 @@ fn respond(text: &str, host: &Host) -> ServerFrame {
       .unwrap_or_default();
     return invalid_request(id);
   };
-  let payload = match payload {
-    RequestPayload::Hello {
-      protocol_version, ..
-    } if protocol_version != PROTOCOL_VERSION => {
-      return failure(
-        id,
-        ErrorCode::UnsupportedProtocolVersion,
-        "Unsupported protocol version",
-      );
-    }
-    RequestPayload::Hello { .. } => ResponsePayload::Welcome {
-      protocol_version: PROTOCOL_VERSION,
-      host_id: host.id.clone(),
-      host_name: host.name.clone(),
-      host_version: env!("CARGO_PKG_VERSION").into(),
-    },
-    RequestPayload::Ping => ResponsePayload::Pong,
+  let payload = match handle(Arc::clone(host), payload).await {
+    Ok(payload) => payload,
+    Err(code) => return request_error(id, code),
   };
   ServerFrame::Response {
     id,
@@ -182,6 +215,59 @@ fn respond(text: &str, host: &Host) -> ServerFrame {
     payload: Some(payload),
     error: None,
   }
+}
+
+async fn handle(host: Arc<Host>, payload: RequestPayload) -> Result<ResponsePayload, ErrorCode> {
+  let task = match payload {
+    RequestPayload::Ping => return Ok(ResponsePayload::Pong),
+    RequestPayload::Hello {
+      protocol_version, ..
+    } if protocol_version != PROTOCOL_VERSION => {
+      return Err(ErrorCode::UnsupportedProtocolVersion);
+    }
+    RequestPayload::Hello { .. } => spawn_blocking(move || {
+      Ok(ResponsePayload::Welcome {
+        protocol_version: PROTOCOL_VERSION,
+        host_id: host.id.clone(),
+        host_name: host.current_name()?,
+        host_version: env!("CARGO_PKG_VERSION").into(),
+      })
+    }),
+    RequestPayload::HostInfo => spawn_blocking(move || {
+      Ok(ResponsePayload::HostInfo {
+        protocol_version: PROTOCOL_VERSION,
+        host_id: host.id.clone(),
+        host_name: host.current_name()?,
+        host_version: env!("CARGO_PKG_VERSION").into(),
+        os: std::env::consts::OS.into(),
+        projects_dir: host.projects_dir.display().to_string(),
+      })
+    }),
+    RequestPayload::ProjectsList => spawn_blocking(move || host.list_projects()),
+    RequestPayload::ProjectsOpen { path } => {
+      spawn_blocking(move || host.open_project(path.as_ref()))
+    }
+    RequestPayload::ProjectsCreate { name } => spawn_blocking(move || host.create_project(&name)),
+    RequestPayload::AgentsList => spawn_blocking(move || {
+      Ok(ResponsePayload::AgentsList {
+        agents: (host.scanner)(),
+      })
+    }),
+  };
+  task.await.map_err(|_| ErrorCode::Internal)?
+}
+
+fn request_error(id: String, code: ErrorCode) -> ServerFrame {
+  let message = match code {
+    ErrorCode::UnsupportedProtocolVersion => "Unsupported protocol version",
+    ErrorCode::NotFound => "Project not found",
+    ErrorCode::NotADirectory => "Project is not a directory",
+    ErrorCode::AlreadyExists => "Project already exists",
+    ErrorCode::InvalidName => "Invalid project name",
+    ErrorCode::InvalidPath => "Invalid project path",
+    _ => "Internal host error",
+  };
+  failure(id, code, message)
 }
 
 fn invalid_request(id: String) -> ServerFrame {

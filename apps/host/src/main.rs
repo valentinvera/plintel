@@ -22,6 +22,9 @@ enum Command {
     /// Permit an unspecified address such as 0.0.0.0 or ::.
     #[arg(long)]
     allow_all_interfaces: bool,
+    /// Absolute base directory for new projects (defaults to ~/projects).
+    #[arg(long, value_name = "PATH")]
+    projects_dir: Option<PathBuf>,
     #[arg(long, value_name = "PATH")]
     config_dir: Option<PathBuf>,
   },
@@ -29,6 +32,9 @@ enum Command {
   Pair {
     #[arg(long, value_name = "NAME")]
     label: Option<String>,
+    /// Set a persistent display name for this host.
+    #[arg(long, value_name = "NAME")]
+    name: Option<String>,
     #[arg(long, value_name = "PATH")]
     config_dir: Option<PathBuf>,
   },
@@ -61,6 +67,7 @@ async fn run(command: Command) -> io::Result<()> {
     Command::Serve {
       address,
       allow_all_interfaces,
+      projects_dir,
       config_dir,
     } => {
       let address = bind::resolve(&address.bind, address.port, allow_all_interfaces)?;
@@ -68,11 +75,15 @@ async fn run(command: Command) -> io::Result<()> {
       let listener = TcpListener::bind(address)
         .await
         .map_err(|err| io::Error::new(err.kind(), format!("Cannot bind {address}: {err}")))?;
-      server::serve(listener, dir, shutdown()).await?;
+      server::serve(listener, dir, projects_dir, shutdown()).await?;
     }
-    Command::Pair { label, config_dir } => {
+    Command::Pair {
+      label,
+      name,
+      config_dir,
+    } => {
       let dir = config_dir.map_or_else(plintel_core::config_dir, Ok)?;
-      let token = config::pair(&dir, label)?;
+      let token = config::pair(&dir, label, name.as_deref())?;
       eprintln!("Save this pairing token securely. It is shown only once.");
       println!("{token}");
     }

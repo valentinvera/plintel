@@ -6704,6 +6704,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "plintel-client"
+version = "0.1.0"
+dependencies = [
+ "futures",
+ "log",
+ "plintel-acp",
+ "plintel-core",
+ "plintel-host",
+ "serde_json",
+ "tempfile",
+ "tungstenite",
+]
+
+[[package]]
 name = "plintel-core"
 version = "0.1.0"
 dependencies = [

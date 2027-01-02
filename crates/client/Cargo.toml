@@ -1,0 +1,26 @@
+[package]
+name = "plintel-client"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+futures.workspace = true
+# Tungstenite traces raw upgrade headers and frames even for sensitive HeaderValues.
+log = { version = "=0.4.35", features = ["max_level_info"] }
+plintel-core.workspace = true
+serde_json.workspace = true
+tungstenite.workspace = true
+
+[dev-dependencies]
+plintel-acp.workspace = true
+plintel-host = { path = "../../apps/host", features = ["test-support"] }
+tempfile = "=3.27.0"
+
+[[test]]
+name = "sessions"
+harness = false

@@ -1,18 +1,22 @@
-//! One authenticated connection per project, owned entirely by background workers.
+//! One authenticated connection per project, owned entirely by a background worker.
 
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use futures::StreamExt;
 use futures::channel::mpsc::{UnboundedSender, unbounded};
-use plintel_acp::{AcpEvent, EventStream, PermissionAnswer};
+use plintel_acp::{AcpEvent, PermissionAnswer};
 use plintel_agents::AgentKind;
-use plintel_client::{Client, ClientError, EventReceiver, SavedHosts, project_error_message};
+use plintel_client::{
+  Client, ClientError, EventReceiver, SavedHost, SavedHosts, SessionCursor, project_error_message,
+};
 use plintel_core::protocol::{
-  AgentInfo, AgentKind as WireKind, ErrorCode, RequestPayload, ResponsePayload, ServerFrame,
+  AgentInfo, AgentKind as WireKind, ErrorCode, PendingPermission, RequestPayload, ResponsePayload,
 };
 
-use super::events;
+use super::{BackendEvent, EventStream, events};
 
 fn agent_kind(kind: WireKind) -> AgentKind {
   match kind {
@@ -56,11 +60,21 @@ fn session_error(error: ClientError) -> &'static str {
   }
 }
 
-/// The view owns only this sender. The blocking Client never reaches the UI thread.
+fn connect(host: &SavedHost) -> Result<Client, ClientError> {
+  Client::connect_named(
+    host.address().clone(),
+    host.token().clone(),
+    Duration::from_secs(15),
+    "plintel-desktop",
+  )
+}
+
+/// The view owns the sole command sender. Dropping it interrupts reconnect backoff.
 pub struct RemoteSession {
   id: String,
   agent: AgentKind,
   commands: mpsc::Sender<RequestPayload>,
+  reconnecting: Arc<AtomicBool>,
 }
 
 impl RemoteSession {
@@ -75,13 +89,7 @@ impl RemoteSession {
       .iter()
       .find(|host| host.id() == host_id)
       .ok_or("This host is no longer saved.")?;
-    let client = Client::connect_named(
-      host.address().clone(),
-      host.token().clone(),
-      Duration::from_secs(15),
-      "plintel-desktop",
-    )
-    .map_err(session_error)?;
+    let client = connect(host).map_err(session_error)?;
     let ResponsePayload::AgentsList { agents } = client
       .request(RequestPayload::AgentsList)
       .map_err(session_error)?
@@ -97,33 +105,33 @@ impl RemoteSession {
       return Err("Expected a new session from the host.".into());
     };
     let id = session.host_session_id;
-    if !matches!(client.subscribe(&id, None).map_err(session_error)?,
-      ResponsePayload::SessionSubscribed { host_session_id, .. } if host_session_id == id)
-    {
-      return Err("Couldn't subscribe to the remote session.".into());
-    }
-
-    let receiver = client.events().ok_or("Couldn't read remote events.")?;
+    let mut cursor = SessionCursor::default();
+    // An explicit zero asks the host to signal even a gap before the first event.
+    cursor.reset(&id, 0);
+    let connection = Connection::subscribe(client, &id, &cursor).map_err(session_error)?;
     let (events, stream) = unbounded();
     let (commands, requests) = mpsc::channel();
-    let session_id = id.clone();
-    let output = events.clone();
+    let reconnecting = Arc::new(AtomicBool::new(false));
+    let worker = Worker {
+      id: id.clone(),
+      host: host.clone(),
+      cursor,
+      requests,
+      events,
+      reconnecting: Arc::clone(&reconnecting),
+    };
     thread::Builder::new()
-      .name("plintel-session-events".into())
-      .spawn(move || pump_events(receiver, &session_id, output))
-      .map_err(|_| "Couldn't start the remote event reader.")?;
-    let session_id = id.clone();
-    thread::Builder::new()
-      .name("plintel-session-commands".into())
-      .spawn(move || run_commands(client, session_id, requests, events))
-      .map_err(|_| "Couldn't start the remote command worker.")?;
+      .name("plintel-remote-session".into())
+      .spawn(move || worker.run(connection))
+      .map_err(|_| "Couldn't start the remote session worker.")?;
     Ok((
       Self {
         id,
         agent: agent_kind(session.agent),
         commands,
+        reconnecting,
       },
-      stream,
+      stream.boxed(),
     ))
   }
 
@@ -132,6 +140,9 @@ impl RemoteSession {
   }
 
   fn send(&self, request: RequestPayload) -> Result<(), String> {
+    if self.reconnecting.load(Ordering::Acquire) {
+      return Err("Reconnecting to the host.".into());
+    }
     self
       .commands
       .send(request)
@@ -174,73 +185,219 @@ impl RemoteSession {
   }
 }
 
-fn run_commands(
+struct Connection {
   client: Client,
-  id: String,
-  requests: mpsc::Receiver<RequestPayload>,
-  events: UnboundedSender<AcpEvent>,
-) {
-  for request in requests {
-    let error = match client.request(request) {
-      Ok(ResponsePayload::SessionAccepted { host_session_id }) if host_session_id == id => continue,
-      Ok(_) => ClientError::InvalidFrame,
-      // The pump drains buffered events before reporting a disconnect.
-      Err(ClientError::Disconnected) => return,
-      Err(error) => error,
-    };
-    let closed = matches!(
-      error,
-      ClientError::Host {
-        code: ErrorCode::SessionClosed | ErrorCode::NotFound,
-        ..
-      }
-    );
-    let message = if closed {
-      "The remote session is closed."
-    } else {
-      session_error(error)
-    };
-    let _ = events.unbounded_send(AcpEvent::Error(message.into()));
-    if closed {
-      let _ = events.unbounded_send(AcpEvent::Exited);
-      break;
-    }
-  }
-
-  // The last sender was dropped (Back, restart or a stale startup). Drain queued
-  // commands first, including an explicit stop, but never stop just to detach.
-  let _ = client.request(RequestPayload::SessionUnsubscribe {
-    host_session_id: id,
-  });
-  events.close_channel();
-  client.close();
+  receiver: EventReceiver,
+  pending: Vec<PendingPermission>,
 }
 
-fn pump_events(receiver: EventReceiver, id: &str, events: UnboundedSender<AcpEvent>) {
-  while let Ok(frame) = receiver.recv() {
-    let ServerFrame::Event {
-      host_session_id: Some(session),
-      payload,
+impl Connection {
+  fn subscribe(client: Client, id: &str, cursor: &SessionCursor) -> Result<Self, ClientError> {
+    let ResponsePayload::SessionSubscribed {
+      host_session_id,
+      pending_permissions,
       ..
-    } = frame
+    } = client.subscribe(id, cursor.after_seq(id))?
     else {
-      continue;
+      return Err(ClientError::InvalidFrame);
     };
-    if session != id {
-      continue;
+    if host_session_id != id {
+      return Err(ClientError::InvalidFrame);
     }
-    let Some(event) = events::convert(payload) else {
-      continue;
-    };
-    let exited = matches!(event, AcpEvent::Exited);
-    if events.unbounded_send(event).is_err() || exited {
-      events.close_channel();
-      return;
+    let receiver = client.events().ok_or(ClientError::Disconnected)?;
+    Ok(Self {
+      client,
+      receiver,
+      pending: pending_permissions,
+    })
+  }
+}
+
+/// One owner swaps the command client and event receiver together. The client's
+/// transport thread continues to buffer wire events while a command is in flight.
+struct Worker {
+  id: String,
+  host: SavedHost,
+  cursor: SessionCursor,
+  requests: mpsc::Receiver<RequestPayload>,
+  events: UnboundedSender<BackendEvent>,
+  reconnecting: Arc<AtomicBool>,
+}
+
+enum PumpExit {
+  Finished,
+  Disconnected,
+}
+
+impl Worker {
+  fn run(mut self, mut connection: Connection) {
+    while let PumpExit::Disconnected = self.pump(&mut connection) {
+      self.reconnecting.store(true, Ordering::Release);
+      drop(connection);
+      if self
+        .events
+        .unbounded_send(BackendEvent::Reconnecting)
+        .is_err()
+      {
+        return;
+      }
+      let Some(next) = self.reconnect() else { return };
+      connection = next;
+      self.reconnecting.store(false, Ordering::Release);
+      if self
+        .events
+        .unbounded_send(BackendEvent::Reconnected)
+        .is_err()
+      {
+        return;
+      }
+      // Only re-enable interrupted decisions that are still pending on the host.
+      // Other decisions remain disabled until the replayed resolution arrives.
+      for request in &connection.pending {
+        let _ = self
+          .events
+          .unbounded_send(BackendEvent::PermissionStillPending {
+            request_id: request.request_id,
+          });
+      }
     }
   }
-  let _ = events.unbounded_send(AcpEvent::Error("Lost connection to the host.".into()));
-  let _ = events.unbounded_send(AcpEvent::Exited);
-  events.close_channel();
+
+  fn pump(&mut self, connection: &mut Connection) -> PumpExit {
+    loop {
+      match self.requests.try_recv() {
+        Ok(request) => {
+          if let Some(exit) = self.command(&connection.client, request) {
+            return exit;
+          }
+        }
+        Err(mpsc::TryRecvError::Disconnected) => {
+          // Back and restart detach only, after any queued explicit stop.
+          let _ = connection
+            .client
+            .request(RequestPayload::SessionUnsubscribe {
+              host_session_id: self.id.clone(),
+            });
+          return PumpExit::Finished;
+        }
+        Err(mpsc::TryRecvError::Empty) => {}
+      }
+      let frame = match connection.receiver.recv_timeout(Duration::from_millis(20)) {
+        Ok(frame) => frame,
+        Err(ClientError::Timeout) => continue,
+        Err(_) => return PumpExit::Disconnected,
+      };
+      let event = match events::convert(frame, &self.id, &mut self.cursor, &mut connection.pending)
+      {
+        Ok(Some(event)) => event,
+        Ok(None) => continue,
+        Err(events::MissingHistory) => return PumpExit::Disconnected,
+      };
+      let exited = matches!(event, BackendEvent::Acp(AcpEvent::Exited));
+      if self.events.unbounded_send(event).is_err() || exited {
+        return PumpExit::Finished;
+      }
+    }
+  }
+
+  fn command(&self, client: &Client, request: RequestPayload) -> Option<PumpExit> {
+    let permission = match &request {
+      RequestPayload::SessionRespondPermission { request_id, .. } => Some(*request_id),
+      _ => None,
+    };
+    let prompt = matches!(request, RequestPayload::SessionPrompt { .. });
+    let error = match client.request(request) {
+      Ok(ResponsePayload::SessionAccepted { host_session_id }) if host_session_id == self.id => {
+        return None;
+      }
+      Ok(_) => ClientError::InvalidFrame,
+      Err(ClientError::Host {
+        code: ErrorCode::SessionClosed | ErrorCode::NotFound,
+        ..
+      }) => {
+        let _ = self.events.unbounded_send(BackendEvent::SessionEndedOnHost);
+        return Some(PumpExit::Finished);
+      }
+      // Drain buffered events, including a possible exit, before reconnecting.
+      Err(ClientError::Disconnected) => {
+        if prompt {
+          self.error("Couldn't confirm delivery of the message.");
+        }
+        return None;
+      }
+      Err(error) => error,
+    };
+    if let Some(request_id) = permission
+      && matches!(
+        error,
+        ClientError::Host {
+          code: ErrorCode::Conflict,
+          ..
+        }
+      )
+    {
+      let _ = self
+        .events
+        .unbounded_send(BackendEvent::PermissionConflict { request_id });
+    } else {
+      self.error(session_error(error));
+    }
+    None
+  }
+
+  fn error(&self, message: &str) {
+    let _ = self
+      .events
+      .unbounded_send(BackendEvent::Acp(AcpEvent::Error(message.into())));
+  }
+
+  fn reconnect(&self) -> Option<Connection> {
+    for seconds in [1, 2, 5].into_iter().chain(std::iter::repeat(10)) {
+      let deadline = Instant::now() + Duration::from_secs(seconds);
+      loop {
+        match self
+          .requests
+          .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        {
+          Err(mpsc::RecvTimeoutError::Disconnected) => return None,
+          Err(mpsc::RecvTimeoutError::Timeout) => break,
+          // Never replay a command that raced the disconnect.
+          Ok(RequestPayload::SessionPrompt { .. }) => {
+            self.error("Couldn't send the message while disconnected.")
+          }
+          Ok(_) => {}
+        }
+      }
+      let result = connect(&self.host)
+        .and_then(|client| Connection::subscribe(client, &self.id, &self.cursor));
+      match result {
+        Ok(connection) => return Some(connection),
+        Err(ClientError::Host {
+          code: ErrorCode::NotFound | ErrorCode::SessionClosed,
+          ..
+        }) => {
+          let _ = self.events.unbounded_send(BackendEvent::SessionEndedOnHost);
+          return None;
+        }
+        Err(
+          error @ (ClientError::Unauthorized
+          | ClientError::ProtocolMismatch
+          | ClientError::Host {
+            code: ErrorCode::Unauthenticated | ErrorCode::UnsupportedProtocolVersion,
+            ..
+          }),
+        ) => {
+          self.error(session_error(error));
+          let _ = self
+            .events
+            .unbounded_send(BackendEvent::Acp(AcpEvent::Exited));
+          return None;
+        }
+        Err(_) => continue,
+      }
+    }
+    None
+  }
 }
 
 #[cfg(test)]

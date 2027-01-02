@@ -11,10 +11,10 @@ use gpui_kit::*;
 use plintel_acp::{AcpEvent, PermissionAnswer, PermissionOptionId, SessionId};
 use plintel_agents::AgentKind;
 use plintel_app::conversation::{
-  Conversation, EventEffect, FileChange, PermissionCard, SessionStatus, ToolCallRow, ToolCallState,
-  TranscriptItem, relative_time,
+  Conversation, EventEffect, FileChange, PermissionCard, PermissionOutcome, SessionStatus,
+  ToolCallRow, ToolCallState, TranscriptItem, relative_time,
 };
-use plintel_app::session_backend::{SessionBackend, SessionTarget};
+use plintel_app::session_backend::{BackendEvent, SessionBackend, SessionTarget};
 use plintel_core::agent_launch::agent_name;
 use plintel_ui::components::button::{Button, ButtonSize, ButtonVariant};
 use plintel_ui::components::diff_view::DiffView;
@@ -66,10 +66,10 @@ impl ProjectView {
     } else {
       agent_name(agent)
     };
-    let conversation = if target.is_some() {
-      Conversation::new(project.clone())
-    } else {
-      Conversation::not_installed(project.clone())
+    let conversation = match &target {
+      Some(SessionTarget::Remote { .. }) => Conversation::remote(project.clone()),
+      Some(SessionTarget::Local(_)) => Conversation::new(project.clone()),
+      None => Conversation::not_installed(project.clone()),
     };
     let composer = cx.new(|cx| {
       TextareaState::new(window, cx)
@@ -182,16 +182,21 @@ impl ProjectView {
             if this.generation != generation {
               return false;
             }
-            if matches!(event, AcpEvent::SessionCleared) {
+            if matches!(event, BackendEvent::Acp(AcpEvent::SessionCleared)) {
               this.reset_transcript_view();
             }
             let follow = this.is_at_bottom()
               || (this.conversation.status() == SessionStatus::Clearing
-                && matches!(event, AcpEvent::Error(_)));
-            if matches!(event, AcpEvent::Error(_) | AcpEvent::Exited) {
+                && matches!(event, BackendEvent::Acp(AcpEvent::Error(_))));
+            if matches!(
+              event,
+              BackendEvent::Acp(AcpEvent::Error(_) | AcpEvent::Exited)
+                | BackendEvent::Reconnecting
+                | BackendEvent::SessionEndedOnHost
+            ) {
               this.stopping = false;
             }
-            let effect = this.conversation.apply_event(event);
+            let effect = this.conversation.apply_backend_event(event);
             if follow {
               this.scroll.scroll_to_bottom();
             }
@@ -288,21 +293,21 @@ impl ProjectView {
     let Some(SessionBackend::Remote(session)) = &self.backend else {
       return;
     };
-    if self.stopping {
+    if self.stopping || self.conversation.status() == SessionStatus::Reconnecting {
       return;
     }
     match session.stop() {
       Ok(()) => self.stopping = true,
       Err(error) => {
+        // A disconnect can race the click. The worker owns terminal events.
         self.conversation.apply_event(AcpEvent::Error(error));
-        self.conversation.apply_event(AcpEvent::Exited);
       }
     }
     cx.notify();
   }
 
   fn stop(&mut self, cx: &mut Context<Self>) {
-    if self.stopping {
+    if self.stopping || self.conversation.status() == SessionStatus::Reconnecting {
       return;
     }
     let effect = self.conversation.request_stop();
@@ -316,7 +321,7 @@ impl ProjectView {
     option_id: PermissionOptionId,
     cx: &mut Context<Self>,
   ) {
-    if self.stopping {
+    if self.stopping || self.conversation.status() == SessionStatus::Reconnecting {
       return;
     }
     let effect = self.conversation.answer_permission(request_id, option_id);
@@ -385,9 +390,10 @@ impl ProjectView {
 
   fn status_color(&self) -> Hsla {
     match self.conversation.status() {
-      SessionStatus::Starting | SessionStatus::Loading | SessionStatus::Clearing => {
-        self.theme.muted_foreground
-      }
+      SessionStatus::Starting
+      | SessionStatus::Loading
+      | SessionStatus::Clearing
+      | SessionStatus::Reconnecting => self.theme.muted_foreground,
       SessionStatus::Ready => self.theme.success,
       SessionStatus::Working => self.theme.warning,
       SessionStatus::AuthRequired | SessionStatus::NotInstalled | SessionStatus::Exited => {
@@ -400,6 +406,7 @@ impl ProjectView {
     match self.conversation.status() {
       SessionStatus::Starting
       | SessionStatus::Loading
+      | SessionStatus::Reconnecting
       | SessionStatus::Clearing
       | SessionStatus::Ready
       | SessionStatus::Working => self.theme.muted_foreground,
@@ -446,7 +453,7 @@ impl ProjectView {
         return "Session stopped.".into();
       }
     }
-    status.label(self.agent)
+    self.conversation.status_label(self.agent)
   }
 
   fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -545,7 +552,7 @@ impl ProjectView {
               Button::new("stop-session")
                 .variant(ButtonVariant::Outline)
                 .label("Stop session")
-                .disabled(self.stopping)
+                .disabled(self.stopping || status == SessionStatus::Reconnecting)
                 .on_click(cx.listener(|this, _, _, cx| this.stop_session(cx))),
             )
           })
@@ -589,6 +596,9 @@ impl ProjectView {
         .into_any_element();
     }
 
+    let sending = card.outcome == PermissionOutcome::Sending;
+    let disabled =
+      sending || self.stopping || self.conversation.status() == SessionStatus::Reconnecting;
     let request_id = card.request_id;
     let buttons = card
       .options
@@ -604,7 +614,7 @@ impl ProjectView {
         Button::new(format!("permission-option-{index}-{option_index}"))
           .variant(variant)
           .label(option.name.clone())
-          .disabled(self.stopping)
+          .disabled(disabled)
           .on_click(cx.listener(move |this, _, _, cx| {
             this.answer_permission(request_id, option_id.clone(), cx);
           }))
@@ -639,7 +649,24 @@ impl ProjectView {
         )
         .new_file(diff.is_new)
       }))
-      .child(div().flex().flex_wrap().gap_2().children(buttons))
+      .child(
+        div()
+          .flex()
+          .flex_wrap()
+          .items_center()
+          .gap_2()
+          .children(buttons)
+          .when(sending, |row| {
+            row.child(
+              div()
+                .id(("permission-sending", index))
+                .role(Role::Status)
+                .aria_label("Sending…")
+                .text_color(self.theme.muted_foreground)
+                .child("Sending…"),
+            )
+          }),
+      )
       .into_any_element()
   }
 
@@ -986,8 +1013,11 @@ impl ProjectView {
       .py_6()
       .text_center();
 
-    let show_status = status == SessionStatus::Starting
-      || (self.remote_host().is_some() && (self.stopping || status.can_restart()));
+    let show_status = matches!(
+      status,
+      SessionStatus::Starting | SessionStatus::Reconnecting
+    ) || (self.remote_host().is_some()
+      && (self.stopping || status.can_restart()));
     let content = if show_status {
       content.child(
         div()

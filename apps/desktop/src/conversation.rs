@@ -16,6 +16,9 @@ use plintel_acp::{
 };
 use plintel_agents::AgentKind;
 use plintel_core::agent_launch::agent_name;
+use plintel_core::protocol::{PendingPermission, PermissionOutcome as Resolution};
+
+use crate::session_backend::{BackendEvent, permission_request};
 
 /// Lifecycle state of the agent session currently shown by the view.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -25,6 +28,8 @@ pub enum SessionStatus {
   Starting,
   /// The agent accepts a prompt with or without a current session.
   Ready,
+  /// The remote transport is being restored.
+  Reconnecting,
   /// Replaying a saved conversation.
   Loading,
   /// Waiting for the worker to clear the current session.
@@ -45,6 +50,7 @@ impl SessionStatus {
     let name = agent_name(agent);
     match (self, agent) {
       (Self::Starting, _) => format!("Starting {name}…"),
+      (Self::Reconnecting, _) => "Reconnecting…".into(),
       (Self::Ready, _) => "Ready".into(),
       (Self::Loading, _) => "Loading session…".into(),
       (Self::Clearing, _) => "Clearing session…".into(),
@@ -85,7 +91,11 @@ pub struct PermissionChoice {
 pub enum PermissionOutcome {
   /// Waiting for the user to choose an option.
   Pending,
-  /// The user chose this option.
+  /// Waiting for the host to confirm the winning option.
+  Sending,
+  /// A conflict can arrive before or after the host broadcasts the answer.
+  AnsweredElsewhere { option_name: Option<String> },
+  /// The selected option.
   Answered { option_name: String },
   /// The request ended without an answer.
   Cancelled,
@@ -102,11 +112,67 @@ pub struct PermissionCard {
 }
 
 impl PermissionCard {
+  fn unresolved(&self) -> bool {
+    matches!(
+      self.outcome,
+      PermissionOutcome::Pending
+        | PermissionOutcome::Sending
+        | PermissionOutcome::AnsweredElsewhere { option_name: None }
+    )
+  }
+
+  fn cancel(&mut self) {
+    self.diffs.clear();
+    self.outcome = PermissionOutcome::Cancelled;
+  }
+
+  fn conflict(&mut self) {
+    let option_name = match &self.outcome {
+      PermissionOutcome::Answered { option_name } => Some(option_name.clone()),
+      PermissionOutcome::Pending | PermissionOutcome::Sending => None,
+      _ => return,
+    };
+    self.diffs.clear();
+    self.outcome = PermissionOutcome::AnsweredElsewhere { option_name };
+  }
+
+  fn resolve(&mut self, outcome: Resolution, option_id: Option<String>) {
+    if outcome == Resolution::Cancelled {
+      self.cancel();
+      return;
+    }
+    let option_name = option_id.map_or_else(
+      || "Answered".into(),
+      |id| {
+        self
+          .options
+          .iter()
+          .find(|choice| choice.option_id.0.as_ref() == id)
+          .map(|choice| choice.name.clone())
+          .unwrap_or(id)
+      },
+    );
+    self.diffs.clear();
+    self.outcome = if matches!(self.outcome, PermissionOutcome::AnsweredElsewhere { .. }) {
+      PermissionOutcome::AnsweredElsewhere {
+        option_name: Some(option_name),
+      }
+    } else {
+      PermissionOutcome::Answered { option_name }
+    };
+  }
+
   /// The muted one-line record for a resolved card, or `None` while pending.
   pub fn result_line(&self) -> Option<String> {
     let title = self.title.trim_end();
     match &self.outcome {
-      PermissionOutcome::Pending => None,
+      PermissionOutcome::Pending | PermissionOutcome::Sending => None,
+      PermissionOutcome::AnsweredElsewhere { option_name: None } => {
+        Some(format!("{title}: Answered on another device"))
+      }
+      PermissionOutcome::AnsweredElsewhere {
+        option_name: Some(name),
+      } => Some(format!("{title}: {name} · Answered on another device")),
       PermissionOutcome::Answered { option_name } => Some(format!("{title}: {option_name}")),
       PermissionOutcome::Cancelled => Some(format!("{title}: cancelled")),
     }
@@ -281,11 +347,21 @@ pub enum EventEffect {
   CancelTurn,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum Transport {
+  #[default]
+  Local,
+  Connected,
+  Reconnecting,
+  EndedOnHost,
+}
+
 /// Retained conversation state for one project view.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Conversation {
   project_root: PathBuf,
   status: SessionStatus,
+  transport: Transport,
   items: Vec<TranscriptItem>,
   sessions: Vec<SessionSummary>,
   stop_requested: bool,
@@ -300,6 +376,14 @@ impl Conversation {
     }
   }
 
+  /// Remote permission selections stay provisional until the host resolves them.
+  pub fn remote(project_root: impl Into<PathBuf>) -> Self {
+    Self {
+      transport: Transport::Connected,
+      ..Self::new(project_root)
+    }
+  }
+
   /// Represents a project opened without a launchable agent.
   pub fn not_installed(project_root: impl Into<PathBuf>) -> Self {
     Self {
@@ -311,7 +395,17 @@ impl Conversation {
 
   /// Current session lifecycle state.
   pub const fn status(&self) -> SessionStatus {
-    self.status
+    match self.transport {
+      Transport::Reconnecting => SessionStatus::Reconnecting,
+      _ => self.status,
+    }
+  }
+
+  pub fn status_label(&self, agent: Option<AgentKind>) -> String {
+    if self.transport == Transport::EndedOnHost {
+      return "Session ended on host".into();
+    }
+    self.status().label(agent)
   }
 
   /// Transcript entries in display order.
@@ -346,7 +440,7 @@ impl Conversation {
   /// Requests cancellation of the running turn. Returns [`EventEffect::CancelTurn`]
   /// once per working turn; repeated calls and calls outside a working turn do nothing.
   pub fn request_stop(&mut self) -> EventEffect {
-    if self.status != SessionStatus::Working || self.stop_requested {
+    if self.status() != SessionStatus::Working || self.stop_requested {
       return EventEffect::None;
     }
     self.stop_requested = true;
@@ -355,6 +449,9 @@ impl Conversation {
 
   /// Keeps the transcript and starts a fresh session below a divider.
   pub fn restart(&mut self) {
+    if self.transport != Transport::Local {
+      self.transport = Transport::Connected;
+    }
     self.cancel_pending_permissions();
     self.end_streaming_thought();
     self
@@ -371,43 +468,126 @@ impl Conversation {
     request_id: u64,
     option_id: PermissionOptionId,
   ) -> EventEffect {
-    let Some(card) = self.items.iter_mut().find_map(|item| match item {
-      TranscriptItem::Permission(card)
-        if card.request_id == request_id && card.outcome == PermissionOutcome::Pending =>
-      {
-        Some(card)
-      }
-      _ => None,
-    }) else {
+    if self.transport == Transport::Reconnecting {
+      return EventEffect::None;
+    }
+    let local = self.transport == Transport::Local;
+    let Some(card) = self.permission_mut(request_id) else {
       return EventEffect::None;
     };
+    if card.outcome != PermissionOutcome::Pending {
+      return EventEffect::None;
+    }
     let Some(choice) = card
       .options
       .iter()
       .find(|choice| choice.option_id == option_id)
-      .cloned()
     else {
       return EventEffect::None;
     };
-    card.diffs.clear();
-    card.outcome = PermissionOutcome::Answered {
-      option_name: choice.name,
+    card.outcome = if local {
+      card.diffs.clear();
+      PermissionOutcome::Answered {
+        option_name: choice.name.clone(),
+      }
+    } else {
+      PermissionOutcome::Sending
     };
     EventEffect::SelectPermission {
       request_id,
-      option_id: choice.option_id,
+      option_id,
     }
+  }
+
+  // ACP request IDs start over when Restart appends a new session.
+  fn permission_mut(&mut self, request_id: u64) -> Option<&mut PermissionCard> {
+    self
+      .items
+      .iter_mut()
+      .rev()
+      .take_while(|item| !matches!(item, TranscriptItem::Divider(_)))
+      .find_map(|item| match item {
+        TranscriptItem::Permission(card) if card.request_id == request_id => Some(card),
+        _ => None,
+      })
   }
 
   fn cancel_pending_permissions(&mut self) {
     for item in &mut self.items {
       if let TranscriptItem::Permission(card) = item
-        && card.outcome == PermissionOutcome::Pending
+        && card.unresolved()
       {
-        card.diffs.clear();
-        card.outcome = PermissionOutcome::Cancelled;
+        card.cancel();
       }
     }
+  }
+
+  fn replay_gap(&mut self, pending: Vec<PendingPermission>) {
+    self.end_streaming_thought();
+    self.items.push(TranscriptItem::Notice(
+      "Some earlier output is unavailable.".into(),
+    ));
+    for item in &mut self.items {
+      if let TranscriptItem::Permission(card) = item
+        && card.unresolved()
+      {
+        if pending
+          .iter()
+          .any(|request| request.request_id == card.request_id)
+        {
+          card.outcome = PermissionOutcome::Pending;
+        } else {
+          card.cancel();
+        }
+      }
+    }
+    for request in pending {
+      if self.permission_mut(request.request_id).is_none() {
+        self.apply_event(permission_request(request));
+      }
+    }
+  }
+
+  /// Apply host notifications without losing the underlying turn state on disconnect.
+  pub fn apply_backend_event(&mut self, event: BackendEvent) -> EventEffect {
+    match event {
+      BackendEvent::Acp(event) => return self.apply_event(event),
+      BackendEvent::Reconnecting => {
+        self.transport = Transport::Reconnecting;
+        self.stop_requested = false;
+      }
+      BackendEvent::Reconnected => self.transport = Transport::Connected,
+      BackendEvent::PermissionStillPending { request_id } => {
+        if let Some(card) = self.permission_mut(request_id)
+          && card.outcome == PermissionOutcome::Sending
+        {
+          card.outcome = PermissionOutcome::Pending;
+        }
+      }
+      BackendEvent::SessionEndedOnHost => {
+        self.transport = Transport::EndedOnHost;
+        self.apply_event(AcpEvent::Exited);
+        self.status = SessionStatus::Exited;
+      }
+      BackendEvent::PermissionResolved {
+        request_id,
+        outcome,
+        option_id,
+      } => {
+        if let Some(card) = self.permission_mut(request_id) {
+          card.resolve(outcome, option_id);
+        }
+      }
+      BackendEvent::PermissionConflict { request_id } => {
+        if let Some(card) = self.permission_mut(request_id) {
+          card.conflict();
+        }
+      }
+      BackendEvent::ReplayGap {
+        pending_permissions,
+      } => self.replay_gap(pending_permissions),
+    }
+    EventEffect::None
   }
 
   fn end_streaming_thought(&mut self) {
@@ -573,6 +753,14 @@ impl Conversation {
         options,
         diffs,
       } => {
+        // A gap snapshot can include a request that also appears in retained history.
+        if self.transport != Transport::Local {
+          // Another device may have started this turn.
+          self.status = SessionStatus::Working;
+          if self.permission_mut(request_id).is_some() {
+            return EventEffect::None;
+          }
+        }
         let diffs = self.file_changes(diffs);
         let title = self.tool_call_title(&tool_call_id).unwrap_or(title);
         let options = options
@@ -597,7 +785,11 @@ impl Conversation {
         EventEffect::None
       }
       AcpEvent::TurnEnded { stop_reason } => {
-        self.cancel_pending_permissions();
+        // Remote resolutions are explicit. A retained turn end may even predate
+        // a pending request already restored from the subscription snapshot.
+        if self.transport == Transport::Local {
+          self.cancel_pending_permissions();
+        }
         self.end_streaming_thought();
         if stop_reason == StopReason::Cancelled {
           self.items.push(TranscriptItem::Notice("Stopped".into()));
@@ -632,6 +824,9 @@ impl Conversation {
         EventEffect::None
       }
       AcpEvent::Exited => {
+        if self.transport == Transport::Reconnecting {
+          self.transport = Transport::Connected;
+        }
         self.cancel_pending_permissions();
         self.end_streaming_thought();
         // The worker emits `Exited` after reporting `AuthRequired`; the sign-in
@@ -695,8 +890,8 @@ mod tests {
   use plintel_agents::AgentKind;
 
   use super::{
-    Conversation, EventEffect, PermissionCard, PermissionChoice, PermissionOutcome, SessionStatus,
-    ToolCallRow, ToolCallState, TranscriptItem,
+    BackendEvent, Conversation, EventEffect, PendingPermission, PermissionCard, PermissionChoice,
+    PermissionOutcome, Resolution, SessionStatus, ToolCallRow, ToolCallState, TranscriptItem,
   };
 
   const PROJECT_ROOT: &str = "/project";
@@ -1324,6 +1519,215 @@ mod tests {
         }),
       ]
     );
+  }
+
+  fn remote_permission() -> Conversation {
+    let mut conversation = Conversation::remote(PROJECT_ROOT);
+    conversation.apply_backend_event(BackendEvent::Acp(initialized()));
+    conversation.begin_prompt("Edit a file");
+    conversation.apply_backend_event(BackendEvent::Acp(request(42, "Write file")));
+    conversation
+  }
+
+  fn card(conversation: &Conversation, id: u64) -> &PermissionCard {
+    conversation
+      .items()
+      .iter()
+      .rev()
+      .find_map(|item| match item {
+        TranscriptItem::Permission(card) if card.request_id == id => Some(card),
+        _ => None,
+      })
+      .unwrap()
+  }
+
+  fn selected(option: &str) -> BackendEvent {
+    BackendEvent::PermissionResolved {
+      request_id: 42,
+      outcome: Resolution::Selected,
+      option_id: Some(option.into()),
+    }
+  }
+
+  #[test]
+  fn remote_permission_waits_for_the_winning_option() {
+    let mut conversation = remote_permission();
+    assert_eq!(card(&conversation, 42).outcome, PermissionOutcome::Pending);
+    assert_eq!(
+      conversation.answer_permission(42, "allow".into()),
+      EventEffect::SelectPermission {
+        request_id: 42,
+        option_id: "allow".into(),
+      }
+    );
+    assert_eq!(card(&conversation, 42).outcome, PermissionOutcome::Sending);
+    assert_eq!(
+      conversation.answer_permission(42, "deny".into()),
+      EventEffect::None
+    );
+    conversation.apply_backend_event(selected("deny"));
+    assert_eq!(
+      card(&conversation, 42).result_line().as_deref(),
+      Some("Write file: No")
+    );
+    assert_eq!(
+      conversation.answer_permission(42, "allow".into()),
+      EventEffect::None
+    );
+    assert_eq!(conversation.status(), SessionStatus::Working);
+  }
+
+  #[test]
+  fn permission_conflict_and_resolution_commute_without_errors() {
+    for conflict_first in [true, false] {
+      let mut conversation = remote_permission();
+      conversation.answer_permission(42, "allow".into());
+      let conflict = BackendEvent::PermissionConflict { request_id: 42 };
+      if conflict_first {
+        conversation.apply_backend_event(conflict);
+        assert_eq!(
+          card(&conversation, 42).result_line().as_deref(),
+          Some("Write file: Answered on another device")
+        );
+        assert_eq!(
+          conversation.answer_permission(42, "deny".into()),
+          EventEffect::None
+        );
+        conversation.apply_backend_event(selected("deny"));
+      } else {
+        conversation.apply_backend_event(selected("deny"));
+        conversation.apply_backend_event(conflict);
+      }
+      assert_eq!(
+        card(&conversation, 42).result_line().as_deref(),
+        Some("Write file: No · Answered on another device")
+      );
+      assert_eq!(conversation.items().len(), 2);
+      assert_eq!(conversation.status(), SessionStatus::Working);
+    }
+  }
+
+  #[test]
+  fn cancelled_and_unknown_remote_choices_are_final() {
+    let mut conversation = remote_permission();
+    conversation.answer_permission(42, "allow".into());
+    conversation.apply_backend_event(BackendEvent::PermissionResolved {
+      request_id: 42,
+      outcome: Resolution::Cancelled,
+      option_id: None,
+    });
+    assert_eq!(
+      card(&conversation, 42).outcome,
+      PermissionOutcome::Cancelled
+    );
+    assert_eq!(
+      conversation.answer_permission(42, "deny".into()),
+      EventEffect::None
+    );
+    conversation.restart();
+    conversation.apply_event(request(42, "Second request"));
+    conversation.apply_backend_event(selected("other"));
+    assert_eq!(
+      card(&conversation, 42).result_line().as_deref(),
+      Some("Second request: other")
+    );
+    assert!(
+      matches!(&conversation.items()[1], TranscriptItem::Permission(first) if first.outcome == PermissionOutcome::Cancelled)
+    );
+  }
+
+  #[test]
+  fn gap_reconciles_pending_sending_and_missing_cards_once() {
+    let mut conversation = remote_permission();
+    conversation.answer_permission(42, "deny".into());
+    conversation.apply_event(request(43, "Second"));
+    conversation.apply_event(request(44, "Third"));
+    let pending = |request_id| PendingPermission {
+      request_id,
+      tool_call_id: "edit".into(),
+      title: "Edit".into(),
+      options: vec![plintel_core::protocol::PermissionOptionInfo {
+        option_id: "allow".into(),
+        name: "Allow".into(),
+        kind: "allow_once".into(),
+      }],
+      diffs: vec![],
+    };
+    conversation.apply_backend_event(BackendEvent::ReplayGap {
+      pending_permissions: vec![pending(44), pending(45)],
+    });
+    conversation.apply_event(request(45, "Edit"));
+    assert_eq!(conversation.items().len(), 6);
+    assert_eq!(
+      conversation.items()[4],
+      TranscriptItem::Notice("Some earlier output is unavailable.".into())
+    );
+    for id in [42, 43] {
+      assert_eq!(
+        card(&conversation, id).outcome,
+        PermissionOutcome::Cancelled
+      );
+      assert_eq!(
+        conversation.answer_permission(id, "allow".into()),
+        EventEffect::None
+      );
+    }
+    for id in [44, 45] {
+      assert_eq!(card(&conversation, id).outcome, PermissionOutcome::Pending);
+      assert!(matches!(
+        conversation.answer_permission(id, "allow".into()),
+        EventEffect::SelectPermission { .. }
+      ));
+    }
+  }
+
+  #[test]
+  fn interrupted_answers_are_retryable_only_if_the_host_still_needs_them() {
+    let mut conversation = remote_permission();
+    conversation.apply_event(request(43, "Second"));
+    for id in [42, 43] {
+      conversation.answer_permission(id, "allow".into());
+    }
+    conversation.apply_backend_event(BackendEvent::Reconnecting);
+    conversation.apply_backend_event(BackendEvent::PermissionStillPending { request_id: 43 });
+    conversation.apply_backend_event(BackendEvent::Reconnected);
+    assert_eq!(card(&conversation, 43).outcome, PermissionOutcome::Pending);
+    assert_eq!(card(&conversation, 42).outcome, PermissionOutcome::Sending);
+    conversation.apply_backend_event(selected("allow"));
+    assert_eq!(
+      card(&conversation, 42).result_line().as_deref(),
+      Some("Write file: Yes")
+    );
+  }
+
+  #[test]
+  fn reconnect_preserves_turn_and_host_loss_allows_restart() {
+    let mut conversation = remote_permission();
+    let items = conversation.items().to_vec();
+    conversation.apply_backend_event(BackendEvent::Reconnecting);
+    assert_eq!(conversation.status(), SessionStatus::Reconnecting);
+    assert_eq!(conversation.status_label(None), "Reconnecting…");
+    assert_eq!(
+      conversation.answer_permission(42, "allow".into()),
+      EventEffect::None
+    );
+    assert_eq!(conversation.request_stop(), EventEffect::None);
+    assert_eq!(conversation.items(), items);
+    conversation.apply_backend_event(BackendEvent::Reconnected);
+    assert_eq!(conversation.status(), SessionStatus::Working);
+    conversation.apply_backend_event(BackendEvent::Reconnecting);
+    conversation.apply_backend_event(BackendEvent::SessionEndedOnHost);
+    conversation.apply_event(AcpEvent::Exited);
+    assert_eq!(conversation.status(), SessionStatus::Exited);
+    assert!(conversation.status().can_restart());
+    assert_eq!(conversation.status_label(None), "Session ended on host");
+    assert_eq!(
+      card(&conversation, 42).outcome,
+      PermissionOutcome::Cancelled
+    );
+    conversation.restart();
+    conversation.apply_event(initialized());
+    assert_eq!(conversation.status_label(None), "Ready");
   }
 
   #[test]

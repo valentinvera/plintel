@@ -38,6 +38,12 @@ pub(super) enum StartScreenEvent {
     path: PathBuf,
     agent: Option<AgentLaunch>,
   },
+  OpenRemoteProject {
+    host_id: String,
+    host_name: String,
+    path: String,
+    preferred_agent: Option<AgentKind>,
+  },
 }
 
 impl EventEmitter<StartScreenEvent> for StartScreen {}
@@ -131,14 +137,6 @@ enum ProjectsState {
   Error(&'static str),
 }
 
-/// A remote project the user selected, shown as a placeholder until step 3d.
-#[derive(Clone, Debug)]
-struct RemoteSelection {
-  host_id: String,
-  host_name: String,
-  project: ProjectInfo,
-}
-
 impl BrowserLogin {
   fn cancel(&mut self) {
     if let Some(cancel) = self.cancel.take() {
@@ -198,7 +196,6 @@ pub(super) struct StartScreen {
   remove_target: Option<String>,
   host_projects: HashMap<String, ProjectsState>,
   host_generations: HashMap<String, u64>,
-  selected_remote: Option<RemoteSelection>,
   open_path_dialog: DialogHandle,
   open_path_input: Entity<InputState>,
   open_path_target: Option<String>,
@@ -292,7 +289,6 @@ impl StartScreen {
       remove_target: None,
       host_projects: HashMap::new(),
       host_generations: HashMap::new(),
-      selected_remote: None,
       open_path_dialog: DialogHandle::new(false),
       open_path_input: cx
         .new(|cx| InputState::new(window, cx).placeholder("/absolute/path/on/host")),
@@ -740,13 +736,6 @@ impl StartScreen {
     let Some(id) = self.remove_target.take() else {
       return;
     };
-    if self
-      .selected_remote
-      .as_ref()
-      .is_some_and(|s| s.host_id == id)
-    {
-      self.selected_remote = None;
-    }
     let mut next = match &self.hosts {
       Some(Ok(hosts)) => hosts.clone(),
       _ => SavedHosts::default(),
@@ -1264,8 +1253,6 @@ impl StartScreen {
           })),
       );
 
-    let selection = self.selected_remote.as_ref().filter(|s| s.host_id == id);
-
     let mut block = div().flex().flex_col().gap_1().pl_6().pb_2().child(toolbar);
 
     block = match self.host_projects.get(&id) {
@@ -1275,27 +1262,28 @@ impl StartScreen {
       )),
       Some(ProjectsState::Loaded(projects)) => {
         for project in projects {
-          let project = project.clone();
-          let selected = selection.is_some_and(|s| s.project.path == project.path);
-          let variant = if selected {
-            ButtonVariant::Secondary
-          } else {
-            ButtonVariant::Ghost
-          };
           let path = project.path.clone();
           let host_id = id.clone();
           let host_name = name.clone();
           block = block.child(
             Button::new(format!("remote-project-{id}-{path}"))
-              .variant(variant)
-              .aria_label(format!("Select {} on {}", project.name, name))
+              .variant(ButtonVariant::Ghost)
+              .aria_label(format!("Open {} on {}", project.name, name))
               .w_full()
               .h_auto()
               .py_1p5()
               .justify_start()
-              .child(self.remote_project_label(&project))
+              .child(self.remote_project_label(project))
               .on_click(cx.listener(move |this, _, _, cx| {
-                this.select_remote_project(host_id.clone(), host_name.clone(), project.clone(), cx);
+                this.pending_open = None;
+                cx.emit(StartScreenEvent::OpenRemoteProject {
+                  host_id: host_id.clone(),
+                  host_name: host_name.clone(),
+                  path: path.clone(),
+                  preferred_agent: this
+                    .picked_agent
+                    .or_else(|| this.selected_agent().map(AgentLaunch::kind)),
+                });
               })),
           );
         }
@@ -1307,9 +1295,6 @@ impl StartScreen {
       _ => block.child(self.status(format!("host-projects-loading-{id}"), "Loading projects…")),
     };
 
-    if let Some(selection) = selection {
-      block = block.child(self.remote_selection_note(selection));
-    }
     block
   }
 
@@ -1333,42 +1318,6 @@ impl StartScreen {
         )
         .child(self.detail(project.path.clone()).text_ellipsis_middle()),
       )
-  }
-
-  fn remote_selection_note(&self, selection: &RemoteSelection) -> Stateful<Div> {
-    div()
-      .id(format!("remote-selection-{}", selection.host_id))
-      .role(Role::Status)
-      .aria_label(format!(
-        "{} on {}, selected",
-        selection.project.name, selection.host_name
-      ))
-      .flex()
-      .flex_col()
-      .gap_1()
-      .py_1()
-      .child(
-        div()
-          .font_weight(FontWeight::MEDIUM)
-          .child(selection.project.name.clone()),
-      )
-      .child(self.detail(format!("on {}", selection.host_name)))
-      .child(self.install_hint("Remote sessions arrive in the next update."))
-  }
-
-  fn select_remote_project(
-    &mut self,
-    host_id: String,
-    host_name: String,
-    project: ProjectInfo,
-    cx: &mut Context<Self>,
-  ) {
-    self.selected_remote = Some(RemoteSelection {
-      host_id,
-      host_name,
-      project,
-    });
-    cx.notify();
   }
 
   fn host_by_id(&self, id: &str) -> Option<&SavedHost> {
@@ -1420,12 +1369,7 @@ impl StartScreen {
       let _ = view.update_in(cx, |this, window, cx| {
         this.open_connecting = false;
         match result {
-          Ok(ResponsePayload::ProjectOpened { project }) => {
-            this.selected_remote = Some(RemoteSelection {
-              host_id: host_id.clone(),
-              host_name: host.name().to_owned(),
-              project,
-            });
+          Ok(ResponsePayload::ProjectOpened { .. }) => {
             this.reset_open_path_dialog(window, cx);
             this.open_path_dialog.close(window, cx);
             this.load_host_projects(host.clone(), cx);
@@ -1489,12 +1433,7 @@ impl StartScreen {
       let _ = view.update_in(cx, |this, window, cx| {
         this.create_connecting = false;
         match result {
-          Ok(ResponsePayload::ProjectCreated { project }) => {
-            this.selected_remote = Some(RemoteSelection {
-              host_id: host_id.clone(),
-              host_name: host.name().to_owned(),
-              project,
-            });
+          Ok(ResponsePayload::ProjectCreated { .. }) => {
             this.reset_new_project_dialog(window, cx);
             this.new_project_dialog.close(window, cx);
             this.load_host_projects(host.clone(), cx);

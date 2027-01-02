@@ -1,6 +1,7 @@
 //! Headless application orchestration, independent of the desktop UI.
 
 pub mod conversation;
+pub mod session_backend;
 
 #[cfg(test)]
 mod tests {

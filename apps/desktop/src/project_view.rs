@@ -8,13 +8,14 @@ use futures::StreamExt;
 use gpui_kit::base::input::InputEvent;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
-use plintel_acp::{AcpClient, AcpEvent, PermissionAnswer, PermissionOptionId, SessionId};
+use plintel_acp::{AcpEvent, PermissionAnswer, PermissionOptionId, SessionId};
 use plintel_agents::AgentKind;
 use plintel_app::conversation::{
   Conversation, EventEffect, FileChange, PermissionCard, SessionStatus, ToolCallRow, ToolCallState,
   TranscriptItem, relative_time,
 };
-use plintel_core::agent_launch::{AgentLaunch, agent_name};
+use plintel_app::session_backend::{SessionBackend, SessionTarget};
+use plintel_core::agent_launch::agent_name;
 use plintel_ui::components::button::{Button, ButtonSize, ButtonVariant};
 use plintel_ui::components::diff_view::DiffView;
 use plintel_ui::components::markdown::Markdown;
@@ -34,9 +35,11 @@ impl EventEmitter<ProjectViewEvent> for ProjectView {}
 pub(super) struct ProjectView {
   theme: ThemeTokens,
   project: PathBuf,
-  agent: Option<AgentLaunch>,
+  target: Option<SessionTarget>,
   conversation: Conversation,
-  client: Option<AcpClient>,
+  backend: Option<SessionBackend>,
+  agent: Option<AgentKind>,
+  stopping: bool,
   generation: u64,
   composer: Entity<TextareaState>,
   composer_focused: bool,
@@ -50,12 +53,20 @@ impl ProjectView {
   pub(super) fn new(
     mode: ThemeMode,
     project: PathBuf,
-    agent: Option<AgentLaunch>,
+    target: Option<SessionTarget>,
     window: &mut Window,
     cx: &mut Context<Self>,
   ) -> Self {
-    let name = agent_name(agent.as_ref().map(AgentLaunch::kind));
-    let conversation = if agent.is_some() {
+    let agent = match &target {
+      Some(SessionTarget::Local(launch)) => Some(launch.kind()),
+      _ => None,
+    };
+    let name = if matches!(target, Some(SessionTarget::Remote { .. })) {
+      "agent"
+    } else {
+      agent_name(agent)
+    };
+    let conversation = if target.is_some() {
       Conversation::new(project.clone())
     } else {
       Conversation::not_installed(project.clone())
@@ -92,7 +103,9 @@ impl ProjectView {
       project,
       agent,
       conversation,
-      client: None,
+      target,
+      backend: None,
+      stopping: false,
       generation: 1,
       composer,
       composer_focused: false,
@@ -106,37 +119,32 @@ impl ProjectView {
     view
   }
 
-  fn agent_kind(&self) -> Option<AgentKind> {
-    self.agent.as_ref().map(AgentLaunch::kind)
+  fn remote_host(&self) -> Option<&str> {
+    match &self.target {
+      Some(SessionTarget::Remote { host_name, .. }) => Some(host_name),
+      _ => None,
+    }
   }
 
   fn start_session(&mut self, cx: &mut Context<Self>) {
-    let Some(agent) = self.agent.clone() else {
+    let Some(target) = self.target.clone() else {
       return;
     };
-    let name = agent.kind().display_name();
     let project = self.project.clone();
     let generation = self.generation;
 
     cx.spawn(async move |view, cx| {
-      tracing::info!("starting {name} ACP session");
       let started = cx
-        .background_spawn(async move {
-          let config = agent.config(project)?;
-          AcpClient::start(config).map_err(|error| error.to_string())
-        })
+        .background_spawn(async move { target.start(project) })
         .await;
       let (client, mut stream) = match started {
         Ok(started) => started,
         Err(error) => {
-          tracing::warn!(%error, "{name} failed to start");
           let _ = view.update(cx, |this, cx| {
             if this.generation != generation {
               return;
             }
-            this
-              .conversation
-              .apply_event(AcpEvent::Error(format!("Couldn't start {name}: {error}")));
+            this.conversation.apply_event(AcpEvent::Error(error));
             this.conversation.apply_event(AcpEvent::Exited);
             cx.notify();
           });
@@ -145,11 +153,21 @@ impl ProjectView {
       };
 
       let installed = view
-        .update(cx, |this, cx| {
+        .update_in(cx, |this, window, cx| {
           if this.generation != generation {
             return false;
           }
-          this.client = Some(client);
+          if let SessionBackend::Remote(session) = &client {
+            this.agent = Some(session.agent());
+            this.composer.update(cx, |state, cx| {
+              state.set_placeholder(
+                format!("Message {}…", session.agent().display_name()),
+                window,
+                cx,
+              );
+            });
+          }
+          this.backend = Some(client);
           cx.notify();
           true
         })
@@ -158,7 +176,6 @@ impl ProjectView {
         return;
       }
 
-      tracing::info!("{name} ACP session started");
       while let Some(event) = stream.next().await {
         let alive = view
           .update(cx, |this, cx| {
@@ -171,6 +188,9 @@ impl ProjectView {
             let follow = this.is_at_bottom()
               || (this.conversation.status() == SessionStatus::Clearing
                 && matches!(event, AcpEvent::Error(_)));
+            if matches!(event, AcpEvent::Error(_) | AcpEvent::Exited) {
+              this.stopping = false;
+            }
             let effect = this.conversation.apply_event(event);
             if follow {
               this.scroll.scroll_to_bottom();
@@ -189,10 +209,11 @@ impl ProjectView {
         if this.generation != generation {
           return;
         }
+        this.backend = None;
+        this.stopping = false;
         this.conversation.apply_event(AcpEvent::Exited);
         cx.notify();
       });
-      tracing::info!("{name} ACP session stream closed");
     })
     .detach();
   }
@@ -201,7 +222,7 @@ impl ProjectView {
     match effect {
       EventEffect::None => {}
       EventEffect::RefreshSessions => {
-        if let Some(client) = &self.client
+        if let Some(client) = &self.backend
           && client.list_sessions().is_err()
         {
           self.conversation.apply_event(AcpEvent::SessionListFailed);
@@ -211,7 +232,7 @@ impl ProjectView {
         request_id,
         option_id,
       } => {
-        if let Some(client) = self.client.as_ref()
+        if let Some(client) = self.backend.as_ref()
           && let Err(error) =
             client.respond_permission(request_id, PermissionAnswer::Selected(option_id))
         {
@@ -219,7 +240,7 @@ impl ProjectView {
         }
       }
       EventEffect::CancelTurn => {
-        if let Some(client) = self.client.as_ref()
+        if let Some(client) = self.backend.as_ref()
           && let Err(error) = client.cancel()
         {
           tracing::warn!(%error, "failed to cancel ACP turn");
@@ -243,14 +264,11 @@ impl ProjectView {
     if self.conversation.status() != SessionStatus::Ready {
       return;
     }
-    let Some(client) = &self.client else {
+    let Some(client) = &self.backend else {
       return;
     };
     let loading = target.is_some();
-    let result = match target {
-      Some(id) => client.load_session(id),
-      None => client.new_session(),
-    };
+    let result = client.switch_session(target);
     if let Err(error) = result {
       self.conversation.apply_event(AcpEvent::Error(format!(
         "Couldn't switch sessions: {error}"
@@ -266,7 +284,27 @@ impl ProjectView {
     cx.notify();
   }
 
+  fn stop_session(&mut self, cx: &mut Context<Self>) {
+    let Some(SessionBackend::Remote(session)) = &self.backend else {
+      return;
+    };
+    if self.stopping {
+      return;
+    }
+    match session.stop() {
+      Ok(()) => self.stopping = true,
+      Err(error) => {
+        self.conversation.apply_event(AcpEvent::Error(error));
+        self.conversation.apply_event(AcpEvent::Exited);
+      }
+    }
+    cx.notify();
+  }
+
   fn stop(&mut self, cx: &mut Context<Self>) {
+    if self.stopping {
+      return;
+    }
     let effect = self.conversation.request_stop();
     self.perform_effect(effect);
     cx.notify();
@@ -278,17 +316,27 @@ impl ProjectView {
     option_id: PermissionOptionId,
     cx: &mut Context<Self>,
   ) {
+    if self.stopping {
+      return;
+    }
     let effect = self.conversation.answer_permission(request_id, option_id);
     self.perform_effect(effect);
     cx.notify();
   }
 
   fn restart(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-    if self.agent.is_none() {
+    if self.target.is_none() {
       return;
     }
     self.generation = self.generation.wrapping_add(1);
-    self.client = None;
+    self.backend = None;
+    self.stopping = false;
+    if self.remote_host().is_some() {
+      self.agent = None;
+      self.composer.update(cx, |state, cx| {
+        state.set_placeholder("Message agent…", window, cx)
+      });
+    }
     self.conversation.restart();
     self.scroll.scroll_to_bottom();
     tracing::info!("restarting ACP session");
@@ -303,7 +351,8 @@ impl ProjectView {
   }
 
   fn can_send(&self, cx: &Context<Self>) -> bool {
-    self.conversation.status() == SessionStatus::Ready
+    !self.stopping
+      && self.conversation.status() == SessionStatus::Ready
       && !self.composer.read(cx).value().trim().is_empty()
   }
 
@@ -312,7 +361,7 @@ impl ProjectView {
       return;
     }
     let text = self.composer.read(cx).value().to_string();
-    let result = match self.client.as_ref() {
+    let result = match self.backend.as_ref() {
       Some(client) => client.prompt(text.clone()),
       None => return,
     };
@@ -360,15 +409,59 @@ impl ProjectView {
     }
   }
 
-  fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
-    let name = self
+  fn project_name(&self) -> String {
+    if self.remote_host().is_some() {
+      // A Windows host may supply backslashes to a Linux desktop.
+      let path = self.project.to_string_lossy();
+      return path
+        .rsplit(['/', '\\'])
+        .find(|name| !name.is_empty())
+        .unwrap_or(&path)
+        .to_owned();
+    }
+    self
       .project
       .file_name()
       .unwrap_or(self.project.as_os_str())
       .to_string_lossy()
-      .into_owned();
+      .into_owned()
+  }
+
+  fn status_label(&self) -> String {
+    if self.stopping {
+      return "Stopping session…".into();
+    }
     let status = self.conversation.status();
-    let status_text = SharedString::from(status.label(self.agent_kind()));
+    if let Some(host) = self.remote_host() {
+      if status == SessionStatus::AuthRequired && self.backend.is_some() {
+        return format!(
+          "Sign in to {} on {host}, then stop and restart the session.",
+          agent_name(self.agent)
+        );
+      }
+      if status == SessionStatus::Starting && self.backend.is_none() {
+        return "Connecting…".into();
+      }
+      if status == SessionStatus::Exited && self.agent.is_none() {
+        return "Session stopped.".into();
+      }
+    }
+    status.label(self.agent)
+  }
+
+  fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    let mut name = self.project_name();
+    let mut tooltip = self.project.display().to_string();
+    let host = self.remote_host();
+    if let Some(host) = host {
+      name = format!("{name} on {host}");
+      tooltip = format!("{tooltip} on {host}");
+    }
+    let status = self.conversation.status();
+    let status_text = SharedString::from(self.status_label());
+    // A sign-in request can end a turn without terminating the remote agent.
+    let active_remote =
+      matches!(self.backend, Some(SessionBackend::Remote(_))) && status != SessionStatus::Exited;
 
     div()
       .id("project-header")
@@ -406,7 +499,7 @@ impl ProjectView {
               .min_w_0()
               .child(
                 div().min_w_0().w_full().child(
-                  Tooltip::new("project-name-tooltip", self.project.display().to_string()).child(
+                  Tooltip::new("project-name-tooltip", tooltip).child(
                     div()
                       .id("project-name")
                       .role(Role::Heading)
@@ -447,16 +540,30 @@ impl ProjectView {
                   ),
               ),
           )
-          .when(!self.conversation.items().is_empty(), |header| {
+          .when(active_remote, |header| {
             header.child(
-              Button::new("new-session")
+              Button::new("stop-session")
                 .variant(ButtonVariant::Outline)
-                .label("New session")
-                .disabled(status != SessionStatus::Ready)
-                .on_click(cx.listener(|this, _, window, cx| this.switch_session(None, window, cx))),
+                .label("Stop session")
+                .disabled(self.stopping)
+                .on_click(cx.listener(|this, _, _, cx| this.stop_session(cx))),
             )
           })
-          .when(status.can_restart(), |header| {
+          .when(
+            host.is_none() && !self.conversation.items().is_empty(),
+            |header| {
+              header.child(
+                Button::new("new-session")
+                  .variant(ButtonVariant::Outline)
+                  .label("New session")
+                  .disabled(status != SessionStatus::Ready)
+                  .on_click(
+                    cx.listener(|this, _, window, cx| this.switch_session(None, window, cx)),
+                  ),
+              )
+            },
+          )
+          .when(status.can_restart() && !active_remote, |header| {
             header.child(
               Button::new("restart-session")
                 .variant(ButtonVariant::Outline)
@@ -497,6 +604,7 @@ impl ProjectView {
         Button::new(format!("permission-option-{index}-{option_index}"))
           .variant(variant)
           .label(option.name.clone())
+          .disabled(self.stopping)
           .on_click(cx.listener(move |this, _, _, cx| {
             this.answer_permission(request_id, option_id.clone(), cx);
           }))
@@ -863,12 +971,7 @@ impl ProjectView {
 
   fn render_empty_state(&self, cx: &mut Context<Self>) -> impl IntoElement {
     let status = self.conversation.status();
-    let name = self
-      .project
-      .file_name()
-      .unwrap_or(self.project.as_os_str())
-      .to_string_lossy()
-      .into_owned();
+    let name = self.project_name();
     let content = div()
       .id("transcript-empty")
       .role(Role::Group)
@@ -883,12 +986,14 @@ impl ProjectView {
       .py_6()
       .text_center();
 
-    let content = if status == SessionStatus::Starting {
+    let show_status = status == SessionStatus::Starting
+      || (self.remote_host().is_some() && (self.stopping || status.can_restart()));
+    let content = if show_status {
       content.child(
         div()
           .text_sm()
           .text_color(self.theme.muted_foreground)
-          .child(status.label(self.agent_kind())),
+          .child(self.status_label()),
       )
     } else {
       content
@@ -897,10 +1002,7 @@ impl ProjectView {
             .text_base()
             .font_weight(FontWeight::MEDIUM)
             .text_color(self.theme.foreground)
-            .child(format!(
-              "Ask {} about {name}",
-              agent_name(self.agent_kind())
-            )),
+            .child(format!("Ask {} about {name}", agent_name(self.agent))),
         )
         .child(
           div()
@@ -976,6 +1078,7 @@ impl ProjectView {
     };
     let action_button = if working {
       Button::new("stop-turn")
+        .disabled(self.stopping)
         .variant(ButtonVariant::Outline)
         .label("Stop")
         .on_click(cx.listener(|this, _, _, cx| this.stop(cx)))
@@ -1021,13 +1124,15 @@ impl ProjectView {
                   this.stop(cx);
                 }
               }))
-              .child(
-                div().flex_1().min_w_0().child(
-                  Textarea::new(&self.composer)
-                    .bordered(false)
-                    .aria_label(format!("Message {}", agent_name(self.agent_kind()))),
+              .child(div().flex_1().min_w_0().child(
+                Textarea::new(&self.composer).bordered(false).aria_label(
+                  if self.agent.is_none() && self.remote_host().is_some() {
+                    "Message agent".to_owned()
+                  } else {
+                    format!("Message {}", agent_name(self.agent))
+                  },
                 ),
-              )
+              ))
               .child(action_button),
           ),
       )

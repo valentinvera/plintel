@@ -12,7 +12,6 @@ workspace = true
 default = []
 desktop = [
   "dep:gpui-kit",
-  "dep:tracing",
   "dep:tracing-subscriber",
   "plintel-ui/desktop",
 ]
@@ -31,8 +30,12 @@ plintel-core.workspace = true
 plintel-ui = { workspace = true }
 similar = { workspace = true }
 gpui-kit = { workspace = true, optional = true }
-tracing = { workspace = true, optional = true }
+tracing.workspace = true
 tracing-subscriber = { workspace = true, optional = true }
+
+[target.'cfg(unix)'.dependencies]
+serde_json.workspace = true
+tempfile = "=3.27.0"
 
 [dev-dependencies]
 plintel-host = { path = "../host", features = ["test-support"] }

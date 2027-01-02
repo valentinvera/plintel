@@ -173,6 +173,9 @@ impl ProjectView {
               );
             });
           }
+          this
+            .conversation
+            .set_remote(matches!(client, SessionBackend::Remote(_)));
           this.backend = Some(client);
           cx.notify();
           true
@@ -565,7 +568,7 @@ impl ProjectView {
           })
           .when(
             !self.conversation.items().is_empty()
-              && (host.is_none() || status == SessionStatus::Ready),
+              && (!self.conversation.is_remote() || status == SessionStatus::Ready),
             |header| {
               header.child(
                 Button::new("new-session")
@@ -1024,7 +1027,7 @@ impl ProjectView {
     let show_status = matches!(
       status,
       SessionStatus::Starting | SessionStatus::Reconnecting
-    ) || (self.remote_host().is_some()
+    ) || (self.conversation.is_remote()
       && (self.stopping || status.can_restart()));
     let content = if show_status {
       content.child(

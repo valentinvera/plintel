@@ -1,6 +1,9 @@
 //! Real host, saved credentials and stdio worker, all under temporary directories.
 #[path = "../../../crates/client/tests/common/mod.rs"]
 mod common;
+#[cfg(unix)]
+#[path = "remote_session/local_host.rs"]
+mod local_host;
 
 use std::env;
 use std::io::{self, BufRead, Write};
@@ -27,7 +30,11 @@ use serde_json::{Value, json};
 
 fn main() {
   match env::args().nth(1).as_deref() {
-    Some("--stdio") => fake_agent(),
+    Some("--stdio" | "acp") => fake_agent(),
+    #[cfg(unix)]
+    Some("pair") => local_host::pair(),
+    #[cfg(unix)]
+    Some("--local") => local_host::open(),
     Some("--isolated") => {
       let home = std::path::PathBuf::from(env::args_os().nth(2).unwrap());
       assert_eq!(
@@ -43,6 +50,8 @@ fn main() {
       saved_sessions();
       idle_exit();
       reconnect_scenarios();
+      #[cfg(unix)]
+      local_host::lifecycle();
     }
     _ => {
       // Isolate SavedHosts::load without mutating the test process's environment.

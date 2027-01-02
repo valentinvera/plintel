@@ -23,8 +23,6 @@ import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FloatingActionButton
@@ -53,6 +51,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.valentinvera.plintel.R
 import dev.valentinvera.plintel.domain.Host
 import dev.valentinvera.plintel.domain.HostStatus
+import dev.valentinvera.plintel.ui.NavigationCard
 import dev.valentinvera.plintel.ui.theme.ColorDestructive
 import dev.valentinvera.plintel.ui.theme.ColorSuccess
 import dev.valentinvera.plintel.ui.theme.ColorWarning
@@ -61,6 +60,7 @@ import dev.valentinvera.plintel.ui.theme.ColorWarning
 fun HostsScreen(
     viewModel: HostsViewModel,
     onOpenHost: (String) -> Unit,
+    modifier: Modifier = Modifier,
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val addHostState by viewModel.addHostState.collectAsStateWithLifecycle()
@@ -76,6 +76,7 @@ fun HostsScreen(
     }
 
     Scaffold(
+        modifier = modifier,
         topBar = {
             TopAppBar(
                 title = { Text(stringResource(R.string.hosts_title)) },
@@ -206,15 +207,11 @@ private fun HostCard(
     onOpen: () -> Unit,
     onRemove: () -> Unit,
 ) {
-    Card(
+    NavigationCard(
         onClick = onOpen,
         modifier = Modifier
             .fillMaxWidth()
             .padding(horizontal = 16.dp, vertical = 6.dp),
-        colors = CardDefaults.cardColors(
-            containerColor = MaterialTheme.colorScheme.surface,
-            contentColor = MaterialTheme.colorScheme.onSurface,
-        ),
     ) {
         Row(
             modifier = Modifier

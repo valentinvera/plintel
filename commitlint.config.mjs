@@ -16,6 +16,7 @@ export default {
         "agents",
         "app",
         "ci",
+        "client",
         "core",
         "deps",
         "docs",

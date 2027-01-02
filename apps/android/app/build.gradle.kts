@@ -16,8 +16,15 @@ android {
 
         // Only package JNA for ABIs built by tools/build-android-core.sh.
         ndk {
-            abiFilters += listOf("arm64-v8a", "x86_64").filter { abi ->
+            val requestedAbi = providers.gradleProperty("plintelAbi").orNull
+            val available = listOf("arm64-v8a", "x86_64").filter { abi ->
                 file("src/main/jniLibs/$abi/libplintel_mobile.so").isFile
+            }
+            if (requestedAbi == null || requestedAbi == "all") {
+                abiFilters += available
+            } else {
+                require(requestedAbi in available) { "Build android-core for $requestedAbi first" }
+                abiFilters += requestedAbi
             }
         }
 

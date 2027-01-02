@@ -11,7 +11,8 @@ import dev.valentinvera.plintel.AppContainer
 import dev.valentinvera.plintel.ViewModelFactories
 import dev.valentinvera.plintel.navigation.MainViewModel
 import dev.valentinvera.plintel.navigation.Screen
-import dev.valentinvera.plintel.ui.conversation.ConversationPlaceholderScreen
+import dev.valentinvera.plintel.ui.conversation.ConversationScreen
+import dev.valentinvera.plintel.ui.conversation.ConversationViewModel
 import dev.valentinvera.plintel.ui.hostdetail.HostDetailScreen
 import dev.valentinvera.plintel.ui.hostdetail.HostDetailViewModel
 import dev.valentinvera.plintel.ui.hosts.HostsScreen
@@ -51,16 +52,20 @@ fun PlintelApp() {
                 HostDetailScreen(
                     viewModel = detailViewModel,
                     onBack = { mainViewModel.back() },
-                    onOpenConversation = { title, path ->
-                        mainViewModel.openConversation(title, path)
-                    },
+                    hostId = current.hostId,
+                    onOpenConversation = mainViewModel::openConversation,
                 )
             }
 
             is Screen.Conversation -> {
-                ConversationPlaceholderScreen(
-                    title = current.title,
-                    path = current.path,
+                val conversation: ConversationViewModel = viewModel(
+                    viewModelStoreOwner = mainViewModel.conversationOwner,
+                    key = "conv-${current.hostId}-${current.projectPath}-${current.hostSessionId ?: "project"}",
+                    factory = ViewModelFactories.conversation(container, current),
+                )
+                ConversationScreen(
+                    projectName = current.projectName,
+                    viewModel = conversation,
                     onBack = { mainViewModel.back() },
                 )
             }

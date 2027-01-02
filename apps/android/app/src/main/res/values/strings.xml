@@ -55,6 +55,4 @@
     <string name="project_path_label">Project path</string>
     <string name="open">Open</string>
 
-    <!-- Conversation placeholder -->
-    <string name="conversation_placeholder">Conversation view coming in 5c</string>
 </resources>

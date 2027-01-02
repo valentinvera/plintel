@@ -224,7 +224,8 @@ fn session_lifecycle() {
   let host = Host::start(configure);
   let observer = host.connect();
   let target = save_target(&host_address(&host).to_string(), host.token.clone());
-  let project = host.dir.path().join("projects");
+  // Match the host's long path even when Windows gives TempDir an 8.3 alias.
+  let project = host.dir.path().join("projects").canonicalize().unwrap();
   let (backend, mut stream) = target.clone().start(project.clone()).unwrap();
   assert!(matches!(next(&mut stream), AcpEvent::Initialized { .. }));
   let first = sessions(&observer).remove(0);

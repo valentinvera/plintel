@@ -70,14 +70,20 @@ fn connect(host: &SavedHost) -> Result<Client, ClientError> {
   )
 }
 
+// The host may return verbatim Windows paths even when the desktop runs on Unix.
+fn project_key(path: &str) -> &str {
+  path.strip_prefix(r"\\?\").unwrap_or(path)
+}
+
 fn live_session(
   sessions: Vec<SessionInfo>,
   project: &str,
   preferred: Option<AgentKind>,
 ) -> Option<SessionInfo> {
+  let project = project_key(project);
   sessions
     .into_iter()
-    .filter(|s| s.status != SessionState::Exited && s.project == project)
+    .filter(|s| s.status != SessionState::Exited && project_key(&s.project) == project)
     .max_by_key(|s| (Some(agent_kind(s.agent)) == preferred, s.last_seq))
 }
 
@@ -697,9 +703,14 @@ mod tests {
     assert_eq!(choose_agent(&[], None), None);
   }
 
-  #[test]
-  fn reattach_prefers_agent_then_sequence_then_last_matching_live_session() {
-    let session = |id: &str, project: &str, agent, status, last_seq| SessionInfo {
+  fn session(
+    id: &str,
+    project: &str,
+    agent: WireKind,
+    status: SessionState,
+    last_seq: u64,
+  ) -> SessionInfo {
+    SessionInfo {
       host_session_id: id.into(),
       project: project.into(),
       agent,
@@ -708,7 +719,21 @@ mod tests {
       subscribers: 0,
       session_id: None,
       pending_permissions: 0,
-    };
+    }
+  }
+
+  #[test]
+  fn reattach_ignores_windows_verbatim_prefix_on_either_path() {
+    let plain = r"C:\projects\demo";
+    let verbatim = r"\\?\C:\projects\demo";
+    for (host, requested) in [(verbatim, plain), (plain, verbatim)] {
+      let live = session("live", host, WireKind::Codex, SessionState::Ready, 1);
+      assert!(live_session(vec![live], requested, None).is_some());
+    }
+  }
+
+  #[test]
+  fn reattach_prefers_agent_then_sequence_then_last_matching_live_session() {
     let sessions = vec![
       session("other", "/other", WireKind::Codex, SessionState::Ready, 100),
       session("ended", "/p", WireKind::Codex, SessionState::Exited, 90),

@@ -168,6 +168,14 @@ fn reconnect_and_replay() {
     next(&events, &mut cursor, id, 6),
     EventPayload::TurnEnded { .. }
   ));
+  assert!(matches!(
+    resumed.subscribe_notifications(Some(0)),
+    Ok(ResponsePayload::NotificationsSubscribed { last_seq: 1, .. })
+  ));
+  let notification = events.recv_timeout(TIMEOUT).unwrap();
+  assert_eq!(cursor.record(&notification), Progress::Untracked);
+  assert_eq!(cursor.after_seq(id), Some(6));
+  resumed.unsubscribe_notifications().unwrap();
   resumed.subscribe(id, cursor.after_seq(id)).unwrap();
   assert_eq!(
     resumed.request(RequestPayload::Ping),

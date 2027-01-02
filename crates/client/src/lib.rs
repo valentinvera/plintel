@@ -157,6 +157,21 @@ impl Client {
     })
   }
 
+  /// Omit the cursor for a fresh snapshot and live notifications only.
+  pub fn subscribe_notifications(
+    &self,
+    after_seq: Option<u64>,
+  ) -> Result<ResponsePayload, ClientError> {
+    self.request(RequestPayload::NotificationsSubscribe { after_seq })
+  }
+
+  pub fn unsubscribe_notifications(&self) -> Result<(), ClientError> {
+    match self.request(RequestPayload::NotificationsUnsubscribe)? {
+      ResponsePayload::NotificationsUnsubscribed => Ok(()),
+      _ => Err(ClientError::InvalidFrame),
+    }
+  }
+
   /// Take the sole event receiver. If the event queue fills, reconnect and resume.
   pub fn events(&self) -> Option<EventReceiver> {
     self.events.lock().ok()?.take()

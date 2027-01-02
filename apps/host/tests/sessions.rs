@@ -45,6 +45,7 @@ fn main() {
         oversized().await;
         errors_and_cleanup().await;
         session_cap().await;
+        notifications().await;
         permissions().await;
         permission_cleanup().await;
         saved_sessions().await;
@@ -372,6 +373,19 @@ impl Client {
     frame["payload"].take()
   }
 
+  async fn notification(&mut self, id: &str, seq: u64, kind: &str) -> Value {
+    let mut frame = self.next().await;
+    assert_eq!(frame["kind"], "event");
+    assert!(frame.get("host_session_id").is_none());
+    assert_eq!(frame["seq"], seq);
+    assert_eq!(frame["payload"]["type"], "notification");
+    let event = frame["payload"]["notification"].take();
+    assert_eq!(event["host_session_id"], id);
+    assert_eq!(event["agent"], "opencode");
+    assert_eq!(event["event"], kind);
+    event
+  }
+
   async fn begin(&mut self, project: &Path) -> String {
     let id = self.start(project).await;
     self.subscribe(&id, None).await;
@@ -640,6 +654,100 @@ async fn session_cap() {
 
 fn answer(id: &str, request: u64, option: Option<&str>) -> Value {
   json!({"method":"session_respond_permission","host_session_id":id,"request_id":request,"option":option})
+}
+
+async fn notifications() {
+  let host = Host::start(ReplayLimits::default()).await;
+  let mut owner = host.connect().await;
+  let mut watcher = host.connect().await;
+  let subscribe = json!({"method":"notifications_subscribe"});
+  assert_eq!(
+    watcher.ok(subscribe.clone()).await,
+    json!({"type":"notifications_subscribed","last_seq":0,"pending_permissions":[]})
+  );
+  let id = owner.begin(host.project()).await;
+  owner.prompt(&id, "permission").await;
+  owner.event(&id, 2, "session_started").await;
+  let request = owner.event(&id, 3, "permission_requested").await;
+  let mut compact = watcher.notification(&id, 1, "permission_requested").await;
+  assert_eq!(
+    compact["project"],
+    json!(host.project().canonicalize().unwrap())
+  );
+  assert_eq!(compact["title"], "Write file");
+  assert_eq!(compact["request_id"], 0);
+  assert_eq!(compact["options"], request["options"]);
+  assert!(compact.get("diffs").is_none());
+  assert!(compact.get("tool_call_id").is_none());
+  compact.as_object_mut().unwrap().remove("event");
+  let mut late = host.connect().await;
+  assert_eq!(
+    late.ok(subscribe.clone()).await,
+    json!({"type":"notifications_subscribed","last_seq":1,"pending_permissions":[compact]})
+  );
+  assert_eq!(late.active().await[0]["subscribers"], 1);
+  drop(late);
+
+  watcher.ok(answer(&id, 0, Some("allow"))).await;
+  let resolved = watcher.notification(&id, 2, "permission_resolved").await;
+  assert_eq!(resolved["outcome"], "selected");
+  assert_eq!(resolved["option_id"], "allow");
+  assert_eq!(
+    watcher.notification(&id, 3, "turn_finished").await["stop_reason"],
+    "end_turn"
+  );
+  watcher.error(answer(&id, 0, None), "conflict").await;
+  owner.event(&id, 4, "permission_resolved").await;
+  owner.event(&id, 5, "agent_message_chunk").await;
+  owner.event(&id, 6, "turn_ended").await;
+
+  owner.prompt(&id, "fail-permission").await;
+  watcher.notification(&id, 4, "permission_requested").await;
+  let cancelled = watcher.notification(&id, 5, "permission_resolved").await;
+  assert_eq!(cancelled["request_id"], 1);
+  assert_eq!(cancelled["outcome"], "cancelled");
+  let failed = watcher.notification(&id, 6, "turn_failed").await;
+  assert!(failed["message"].as_str().unwrap().contains("-32603"));
+  owner.event(&id, 7, "permission_requested").await;
+  owner.event(&id, 8, "permission_resolved").await;
+  owner.event(&id, 9, "error").await;
+
+  assert_eq!(
+    watcher
+      .ok(json!({"method":"notifications_unsubscribe"}))
+      .await["type"],
+    "notifications_unsubscribed"
+  );
+  owner.prompt(&id, "fail").await;
+  owner.event(&id, 10, "error").await;
+  owner.prompt(&id, "auth").await;
+  owner.event(&id, 11, "auth_required").await;
+  assert_eq!(watcher.ok(json!({"method":"ping"})).await["type"], "pong");
+  let replay = watcher
+    .ok(json!({"method":"notifications_subscribe","after_seq":6}))
+    .await;
+  assert_eq!(replay["last_seq"], 8);
+  assert_eq!(replay["pending_permissions"], json!([]));
+  watcher.notification(&id, 7, "turn_failed").await;
+  watcher.notification(&id, 8, "turn_failed").await;
+  owner.prompt(&id, "exit").await;
+  let exit = watcher.notification(&id, 9, "session_exited").await;
+  assert!(matches!(
+    exit["reason"].as_str(),
+    Some("agent_exited" | "error")
+  ));
+
+  let mut other = host.connect().await;
+  let stopped = other.begin(&host.project().join("projects")).await;
+  other
+    .ok(json!({"method":"session_stop","host_session_id":stopped}))
+    .await;
+  assert_eq!(
+    other.event(&stopped, 2, "exited").await["reason"],
+    "stopped"
+  );
+  assert_eq!(watcher.ok(subscribe).await["last_seq"], 9);
+  host.stop().await;
 }
 
 async fn permissions() {
@@ -997,16 +1105,23 @@ async fn idle_reaping() {
     assert_eq!(observer.active().await[0]["status"], "ready");
   }
   tokio::time::sleep(idle * 2).await;
+  let mut watcher = host.connect().await;
+  let subscribe = json!({"method":"notifications_subscribe"});
+  let checkpoint = watcher.ok(subscribe.clone()).await;
   observer
     .ok(json!({"method":"session_unsubscribe","host_session_id":id}))
     .await;
   tokio::time::sleep(idle / 2).await;
   assert_eq!(observer.active().await[0]["status"], "ready");
   tokio::time::sleep(idle * 2).await;
-  assert_eq!(observer.active().await[0]["status"], "exited");
+  let sessions = observer.active().await;
+  assert_eq!(sessions[0]["status"], "exited");
+  assert_eq!(sessions[0]["subscribers"], 0);
   assert_eq!(running_agents(&host), 0);
   observer.subscribe(&id, Some(10)).await;
   assert_eq!(observer.event(&id, 11, "exited").await["reason"], "idle");
+  assert_eq!(watcher.active().await[0]["subscribers"], 1);
+  assert_eq!(watcher.ok(subscribe).await, checkpoint);
   observer.begin(host.project()).await;
   host.stop().await;
 

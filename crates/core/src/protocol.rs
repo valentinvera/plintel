@@ -32,6 +32,11 @@ pub enum RequestPayload {
     agent: AgentKind,
   },
   SessionsActive,
+  NotificationsSubscribe {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    after_seq: Option<u64>,
+  },
+  NotificationsUnsubscribe,
   SessionSubscribe {
     host_session_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -89,6 +94,9 @@ pub enum ServerFrame {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum EventPayload {
   Heartbeat,
+  Notification {
+    notification: HostNotification,
+  },
   Initialized {
     agent_name: Option<String>,
     agent_version: Option<String>,
@@ -196,6 +204,12 @@ pub enum ResponsePayload {
   SessionsActive {
     sessions: Vec<SessionInfo>,
   },
+  NotificationsSubscribed {
+    last_seq: u64,
+    /// Authoritative across all sessions through last_seq.
+    pending_permissions: Vec<NotificationPermission>,
+  },
+  NotificationsUnsubscribed,
   SessionSubscribed {
     host_session_id: String,
     last_seq: u64,
@@ -242,6 +256,49 @@ pub struct PermissionOptionInfo {
   pub kind: String,
 }
 
+/// Compact permission for a host watcher. Diffs remain on the session stream.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct NotificationPermission {
+  pub host_session_id: String,
+  pub project: String,
+  pub agent: AgentKind,
+  pub request_id: u64,
+  pub title: String,
+  pub options: Vec<PermissionOptionInfo>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum HostNotification {
+  PermissionRequested(NotificationPermission),
+  PermissionResolved {
+    host_session_id: String,
+    project: String,
+    agent: AgentKind,
+    request_id: u64,
+    outcome: PermissionOutcome,
+    option_id: Option<String>,
+  },
+  TurnFinished {
+    host_session_id: String,
+    project: String,
+    agent: AgentKind,
+    stop_reason: String,
+  },
+  TurnFailed {
+    host_session_id: String,
+    project: String,
+    agent: AgentKind,
+    message: String,
+  },
+  SessionExited {
+    host_session_id: String,
+    project: String,
+    agent: AgentKind,
+    reason: ExitReason,
+  },
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct PendingPermission {
   pub request_id: u64,
@@ -274,6 +331,7 @@ pub enum ExitReason {
   Shutdown,
   AgentExited,
   LoadFailed,
+  Error,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -368,6 +426,9 @@ mod tests {
       json!({"method": "agents_list"}),
       json!({"method":"session_start","project":"/app","agent":"opencode"}),
       json!({"method":"sessions_active"}),
+      json!({"method":"notifications_subscribe"}),
+      json!({"method":"notifications_subscribe","after_seq":3}),
+      json!({"method":"notifications_unsubscribe"}),
       json!({"method":"session_subscribe","host_session_id":"s"}),
       json!({"method":"session_subscribe","host_session_id":"s","after_seq":3}),
       json!({"method":"session_unsubscribe","host_session_id":"s"}),

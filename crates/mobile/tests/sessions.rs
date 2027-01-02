@@ -16,9 +16,10 @@ use plintel_acp::AcpConfig;
 use plintel_core::protocol::{AgentAdapter, AgentInfo, AgentKind, AgentLogin, ErrorCode};
 use plintel_host::{config, serve_for_test, server::ServerOptions};
 use plintel_mobile::{
-  MobileAgentKind, MobileClient, MobileConnectionState, MobileError, MobileEvent,
-  MobileEventListener, MobilePermissionStatus, MobileSessionState, MobileTranscriptItem,
-  MobileTranscriptSnapshot, probe_host,
+  HostNotificationListener, HostWatcher, MobileAgentKind, MobileClient, MobileConnectionState,
+  MobileError, MobileEvent, MobileEventListener, MobileNotificationEvent as Notification,
+  MobilePermissionStatus, MobileSessionState, MobileTranscriptItem, MobileTranscriptSnapshot,
+  probe_host,
 };
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -34,6 +35,8 @@ fn main() {
   browse();
   streaming();
   permission_race();
+  host_watcher();
+  watcher_reconnect();
   reconnect();
   reattach();
   saved_sessions();
@@ -432,6 +435,189 @@ fn permission_race() {
 
   a.disconnect();
   b.disconnect();
+}
+
+struct Notifications(mpsc::Sender<Notification>);
+
+impl HostNotificationListener for Notifications {
+  fn on_notification_event(&self, event: Notification) {
+    let _ = self.0.send(event);
+  }
+}
+
+fn watch(address: String, host: &Host) -> (Arc<HostWatcher>, mpsc::Receiver<Notification>) {
+  let (tx, rx) = mpsc::channel();
+  let watcher = HostWatcher::connect(
+    address,
+    host.token.clone(),
+    1200,
+    Box::new(Notifications(tx)),
+  )
+  .unwrap();
+  (watcher, rx)
+}
+
+fn host_watcher() {
+  let host = Host::start(configure);
+  let project = host.project().display().to_string();
+  let (client, rx) = connect(&host);
+  let first = client
+    .start_session(project.clone(), MobileAgentKind::OpenCode)
+    .unwrap();
+  client.send_prompt("permission".into()).unwrap();
+  wait_snapshot(&rx, |s| pending_request(s) == Some(0));
+  let (watcher, events) = watch(host.address.clone(), &host);
+  let next = || events.recv_timeout(TIMEOUT).unwrap();
+  let Notification::Connected {
+    pending_permissions,
+  } = next()
+  else {
+    panic!("missing initial snapshot");
+  };
+  assert_eq!(watcher.pending_permissions(), pending_permissions);
+  assert_eq!(pending_permissions.len(), 1);
+  assert_eq!(
+    pending_permissions[0].host_session_id,
+    first.host_session_id
+  );
+  assert_eq!(pending_permissions[0].title, "Edit file");
+  assert_eq!(pending_permissions[0].options[0].option_id, "allow");
+
+  // Attaching to another session detaches the first socket. Both agents
+  // assign request 0, so deduplication must include the session id.
+  let second = client
+    .start_session(project, MobileAgentKind::OpenCode)
+    .unwrap();
+  client.send_prompt("permission".into()).unwrap();
+  let Notification::PermissionRequested { permission } = next() else {
+    panic!("missing live permission");
+  };
+  assert_eq!(permission.host_session_id, second.host_session_id);
+  assert_eq!(permission.request_id, 0);
+  assert_eq!(watcher.pending_permissions().len(), 2);
+
+  watcher
+    .respond_permission(first.host_session_id.clone(), 0, Some("allow".into()))
+    .unwrap();
+  assert!(matches!(next(), Notification::PermissionResolved {
+    host_session_id, request_id: 0, option_id: Some(option), cancelled: false, ..
+  } if host_session_id == first.host_session_id && option == "allow"));
+  assert!(
+    matches!(next(), Notification::TurnFinished { host_session_id, stop_reason, .. }
+    if host_session_id == first.host_session_id && stop_reason == "end_turn")
+  );
+  assert_eq!(watcher.pending_permissions(), vec![permission]);
+
+  client.respond_permission(0, Some("allow".into())).unwrap();
+  assert!(matches!(
+    watcher.respond_permission(second.host_session_id.clone(), 0, None),
+    Err(MobileError::Conflict { .. })
+  ));
+  assert!(
+    matches!(next(), Notification::PermissionResolved { host_session_id, .. }
+    if host_session_id == second.host_session_id)
+  );
+  assert!(matches!(next(), Notification::TurnFinished { .. }));
+  assert!(watcher.pending_permissions().is_empty());
+  client.disconnect();
+  assert_eq!(watcher.connection_state(), MobileConnectionState::Connected);
+  watcher.disconnect();
+  watcher.disconnect();
+  assert!(matches!(
+    watcher.connection_state(),
+    MobileConnectionState::Disconnected { .. }
+  ));
+  assert_eq!(
+    watcher.respond_permission(second.host_session_id, 0, None),
+    Err(MobileError::AlreadyClosed)
+  );
+  assert!(matches!(
+    events.try_recv(),
+    Err(mpsc::TryRecvError::Disconnected)
+  ));
+}
+
+fn watcher_reconnect() {
+  let host = Host::start(configure);
+  let mut relay = Relay::start(host.address.parse().unwrap());
+  let (watcher, events) = watch(relay.address(), &host);
+  let next = || events.recv_timeout(TIMEOUT).unwrap();
+  let (client, rx) = connect(&host);
+  client
+    .start_session(
+      host.project().display().to_string(),
+      MobileAgentKind::OpenCode,
+    )
+    .unwrap();
+  assert_eq!(
+    next(),
+    Notification::Connected {
+      pending_permissions: vec![]
+    }
+  );
+  client.send_prompt("permission".into()).unwrap();
+  assert!(matches!(next(), Notification::PermissionRequested { .. }));
+  wait_snapshot(&rx, |s| pending_request(s) == Some(0));
+  let changed = |state| assert_eq!(next(), Notification::ConnectionChanged { state });
+  relay.cut();
+  changed(MobileConnectionState::Reconnecting { attempt: 1 });
+  // Leave the relay down for one failed handshake, then restore the
+  // connection while the original permission is still outstanding.
+  changed(MobileConnectionState::Reconnecting { attempt: 2 });
+  relay.resume();
+  changed(MobileConnectionState::Connected);
+  assert_eq!(watcher.pending_permissions().len(), 1);
+  relay.cut();
+  changed(MobileConnectionState::Reconnecting { attempt: 1 });
+  client.respond_permission(0, Some("allow".into())).unwrap();
+  wait_snapshot(&rx, |s| {
+    has_agent_text(s, "second") && s.status == MobileSessionState::Ready
+  });
+  client.send_prompt("permission".into()).unwrap();
+  wait_snapshot(&rx, |s| pending_request(s) == Some(1));
+  relay.resume();
+  changed(MobileConnectionState::Connected);
+  assert!(matches!(
+    next(),
+    Notification::PermissionResolved { request_id: 0, .. }
+  ));
+  assert!(matches!(next(), Notification::TurnFinished { .. }));
+  let Notification::PermissionRequested { permission } = next() else {
+    panic!("expected a new request during replay");
+  };
+  assert_eq!(permission.request_id, 1);
+  assert_eq!(watcher.pending_permissions(), vec![permission]);
+
+  relay.cut();
+  changed(MobileConnectionState::Reconnecting { attempt: 1 });
+  relay.resume();
+  watcher
+    .respond_permission(
+      client.transcript_snapshot().unwrap().host_session_id,
+      1,
+      Some("allow".into()),
+    )
+    .unwrap();
+  changed(MobileConnectionState::Connected);
+  assert!(matches!(
+    next(),
+    Notification::PermissionResolved { request_id: 1, .. }
+  ));
+  assert!(matches!(next(), Notification::TurnFinished { .. }));
+  assert!(watcher.pending_permissions().is_empty());
+
+  relay.cut();
+  changed(MobileConnectionState::Reconnecting { attempt: 1 });
+  let (done, finished) = mpsc::channel();
+  thread::spawn(move || {
+    watcher.disconnect();
+    done.send(()).unwrap();
+  });
+  finished.recv_timeout(Duration::from_secs(2)).unwrap();
+  assert!(matches!(
+    events.try_recv(),
+    Err(mpsc::TryRecvError::Disconnected)
+  ));
 }
 
 fn reconnect() {

@@ -375,6 +375,13 @@ async fn connection(mut socket: WebSocket, host: Arc<Host>) {
             break;
           }
         }
+        if let Some(receiver) = &mut subs.notifications {
+          while let Ok(frame) = receiver.try_recv() {
+            if send_frame(&mut socket, &frame).await.is_err() {
+              break;
+            }
+          }
+        }
       }).await;
     }
     _ = lagged.recv() => {}
@@ -392,6 +399,14 @@ async fn multiplex(
 ) {
   loop {
     let message = tokio::select! {
+      notification = subs.next_notification() => {
+        // A lagging watcher must reconnect to reconcile its snapshot and cursor.
+        let Ok(frame) = notification else { return };
+        if send_frame(socket, &frame).await.is_err() {
+          return;
+        }
+        continue;
+      }
       Some((id, frame)) = event_rx.recv() => {
         if subs.current(id, &frame) && send_frame(socket, &frame).await.is_err() {
           return;
@@ -482,6 +497,13 @@ async fn handle(
         .command(host_session_id, Command::Respond(request_id, option));
     }
     RequestPayload::SessionsActive => return Ok(host.sessions.active()),
+    RequestPayload::NotificationsSubscribe { after_seq } => {
+      return Ok(subs.subscribe_notifications(&host.sessions, after_seq));
+    }
+    RequestPayload::NotificationsUnsubscribe => {
+      subs.notifications = None;
+      return Ok(ResponsePayload::NotificationsUnsubscribed);
+    }
     RequestPayload::SessionSubscribe {
       host_session_id,
       after_seq,

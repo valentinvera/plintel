@@ -216,6 +216,7 @@ fn convert_acp(payload: EventPayload) -> Option<AcpEvent> {
     EventPayload::Error { message } => AcpEvent::Error(message),
     EventPayload::Exited { .. }
     | EventPayload::Heartbeat
+    | EventPayload::Notification { .. }
     | EventPayload::PermissionResolved { .. }
     | EventPayload::ReplayGap { .. } => return None,
   })

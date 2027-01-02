@@ -17,7 +17,12 @@ android-core abi="x86_64":
   tools/build-android-core.sh --abi {{quote(abi)}}
 
 android-debug abi="x86_64": (android-core abi)
-  cd apps/android && ANDROID_HOME="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/Android/Sdk}}" ./gradlew testDebugUnitTest lintDebug assembleDebug
+  cd apps/android && ANDROID_HOME="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/Android/Sdk}}" ./gradlew testDebugUnitTest lintDebug assembleDebug -PplintelAbi={{quote(abi)}}
+
+# Debug-signed APK for sideloading on a 64-bit ARM device.
+android-apk: (android-core "arm64-v8a")
+  cd apps/android && ANDROID_HOME="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/Android/Sdk}}" ./gradlew assembleDebug -PplintelAbi=arm64-v8a
+  @echo "apps/android/app/build/outputs/apk/debug/app-debug.apk"
 
 install:
   bun install --frozen-lockfile

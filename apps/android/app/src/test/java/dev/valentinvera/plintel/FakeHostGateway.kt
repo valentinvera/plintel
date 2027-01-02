@@ -7,6 +7,8 @@ import dev.valentinvera.plintel.domain.HostGateway
 import dev.valentinvera.plintel.domain.HostInfo
 import dev.valentinvera.plintel.domain.Project
 import dev.valentinvera.plintel.domain.ProjectsList
+import dev.valentinvera.plintel.domain.SessionConnection
+import dev.valentinvera.plintel.domain.SessionEvent
 
 /** In-memory [HostGateway] for JVM ViewModel tests. */
 class FakeHostGateway : HostGateway {
@@ -33,6 +35,19 @@ class FakeHostGateway : HostGateway {
     var activeSessionsError: HostException? = null
 
     var clientOpenCount: Int = 0
+    var sessionFactory: suspend ((SessionEvent) -> Unit) -> SessionConnection = {
+        error("Unexpected session client")
+    }
+
+    override suspend fun openSessionClient(
+        address: String,
+        token: String,
+        timeoutMs: ULong,
+        onEvent: (SessionEvent) -> Unit,
+    ): SessionConnection {
+        clientOpenCount++
+        return sessionFactory(onEvent)
+    }
 
     override suspend fun probeHost(address: String, token: String, timeoutMs: ULong): HostInfo {
         probeError?.let { throw it }

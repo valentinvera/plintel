@@ -47,15 +47,17 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.valentinvera.plintel.R
 import dev.valentinvera.plintel.domain.ActiveSession
-import dev.valentinvera.plintel.domain.AgentKind
 import dev.valentinvera.plintel.domain.Project
-import dev.valentinvera.plintel.domain.SessionState
+import dev.valentinvera.plintel.navigation.Screen
+import dev.valentinvera.plintel.ui.agentLabel
+import dev.valentinvera.plintel.ui.stateLabel
 
 @Composable
 fun HostDetailScreen(
     viewModel: HostDetailViewModel,
     onBack: () -> Unit,
-    onOpenConversation: (title: String, path: String) -> Unit,
+    hostId: String,
+    onOpenConversation: (Screen.Conversation) -> Unit,
 ) {
     val uiState = viewModel.uiState.collectAsStateWithLifecycle().value
     val createProjectState by viewModel.createProjectState.collectAsStateWithLifecycle()
@@ -64,6 +66,10 @@ fun HostDetailScreen(
     var showCreateProject by remember { mutableStateOf(false) }
     var showOpenPath by remember { mutableStateOf(false) }
 
+    // The retained detail model may predate a session started or stopped in chat.
+    LaunchedEffect(viewModel) {
+        if (!uiState.isLoading) viewModel.load()
+    }
     LaunchedEffect(createProjectState.completed) {
         if (createProjectState.completed) {
             viewModel.resetCreateProject()
@@ -124,10 +130,16 @@ fun HostDetailScreen(
                         onCreateProject = { showCreateProject = true },
                         onOpenPath = { showOpenPath = true },
                         onOpenProject = { project ->
-                            onOpenConversation(project.name, project.path)
+                            onOpenConversation(Screen.Conversation(hostId, project.path, project.name))
                         },
                         onOpenSession = { session ->
-                            onOpenConversation(session.project, "")
+                            onOpenConversation(
+                                Screen.Conversation(
+                                    hostId, session.project, projectNameFromPath(session.project),
+                                    hostSessionId = session.hostSessionId,
+                                    agent = session.agent,
+                                ),
+                            )
                         },
                     )
                 }
@@ -337,19 +349,8 @@ private fun SessionRow(session: ActiveSession, onClick: () -> Unit) {
 private fun sessionSubtitle(session: ActiveSession): String =
     "${agentLabel(session.agent)} · ${stateLabel(session.status)}"
 
-private fun agentLabel(agent: AgentKind): String = when (agent) {
-    AgentKind.CODEX -> "Codex"
-    AgentKind.OPEN_CODE -> "OpenCode"
-    AgentKind.CLAUDE_CODE -> "Claude Code"
-}
-
-private fun stateLabel(state: SessionState): String = when (state) {
-    SessionState.STARTING -> "Starting"
-    SessionState.LOADING -> "Loading"
-    SessionState.READY -> "Ready"
-    SessionState.RUNNING -> "Running"
-    SessionState.EXITED -> "Exited"
-}
+internal fun projectNameFromPath(path: String): String =
+    path.trimEnd('/', '\\').substringAfterLast('/').substringAfterLast('\\').ifBlank { path }
 
 @Composable
 private fun CreateProjectDialog(

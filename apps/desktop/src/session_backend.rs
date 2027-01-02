@@ -1,15 +1,44 @@
-//! A project session exposes the same nonblocking commands and ACP stream on both transports.
+//! A project session exposes the same nonblocking commands and event stream on both transports.
 
 mod events;
 mod remote;
 
 use std::path::PathBuf;
 
-use plintel_acp::{AcpClient, EventStream, PermissionAnswer, SessionId};
+use futures::{StreamExt, stream::BoxStream};
+use plintel_acp::{AcpClient, AcpEvent, PermissionAnswer, SessionId};
 use plintel_agents::AgentKind;
 use plintel_core::agent_launch::AgentLaunch;
+use plintel_core::protocol::{PendingPermission, PermissionOutcome as PermissionResolutionOutcome};
 
+pub(crate) use events::permission_request;
 use remote::RemoteSession;
+
+/// Ordered agent output and host notifications for one desktop session.
+#[derive(Debug, Eq, PartialEq)]
+pub enum BackendEvent {
+  Acp(AcpEvent),
+  PermissionResolved {
+    request_id: u64,
+    outcome: PermissionResolutionOutcome,
+    option_id: Option<String>,
+  },
+  PermissionConflict {
+    request_id: u64,
+  },
+  /// A previous attempt may have been interrupted. The host still needs an answer.
+  PermissionStillPending {
+    request_id: u64,
+  },
+  Reconnecting,
+  Reconnected,
+  ReplayGap {
+    pending_permissions: Vec<PendingPermission>,
+  },
+  SessionEndedOnHost,
+}
+
+pub type EventStream = BoxStream<'static, BackendEvent>;
 
 /// Retained across restarts. Credentials are read afresh on the background thread.
 #[derive(Clone)]
@@ -33,7 +62,10 @@ impl SessionTarget {
           .map_err(|error| format!("Couldn't start {name}: {error}"))?;
         let (client, events) =
           AcpClient::start(config).map_err(|error| format!("Couldn't start {name}: {error}"))?;
-        Ok((SessionBackend::Local(client), events))
+        Ok((
+          SessionBackend::Local(client),
+          events.map(BackendEvent::Acp).boxed(),
+        ))
       }
       Self::Remote {
         host_id,

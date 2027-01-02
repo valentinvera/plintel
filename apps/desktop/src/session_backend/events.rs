@@ -5,7 +5,10 @@ use std::path::PathBuf;
 use plintel_acp::{
   AcpEvent, FileDiff, PermissionOption, PermissionOptionKind, StopReason, ToolCallStatus, ToolKind,
 };
-use plintel_core::protocol::{EventPayload, WireFileDiff};
+use plintel_client::{Progress, SessionCursor};
+use plintel_core::protocol::{EventPayload, PendingPermission, ServerFrame, WireFileDiff};
+
+use super::BackendEvent;
 
 fn tool_kind(kind: &str) -> ToolKind {
   match kind {
@@ -46,7 +49,88 @@ fn file_diffs(diffs: Vec<WireFileDiff>) -> Vec<FileDiff> {
     .collect()
 }
 
-pub(super) fn convert(payload: EventPayload) -> Option<AcpEvent> {
+pub(crate) fn permission_request(request: PendingPermission) -> AcpEvent {
+  let PendingPermission {
+    request_id,
+    tool_call_id,
+    title,
+    options,
+    diffs,
+  } = request;
+  let options = options
+    .into_iter()
+    .filter_map(|option| {
+      let kind = match option.kind.as_str() {
+        "allow_once" => PermissionOptionKind::AllowOnce,
+        "allow_always" => PermissionOptionKind::AllowAlways,
+        "reject_once" => PermissionOptionKind::RejectOnce,
+        "reject_always" => PermissionOptionKind::RejectAlways,
+        // Never offer an option whose authorization scope we don't understand.
+        _ => return None,
+      };
+      Some(PermissionOption::new(option.option_id, option.name, kind))
+    })
+    .collect();
+  AcpEvent::PermissionRequested {
+    request_id,
+    tool_call_id: tool_call_id.into(),
+    title,
+    options,
+    diffs: file_diffs(diffs),
+  }
+}
+
+/// Record even session-scoped heartbeats, which can occupy a sequence number.
+/// An unmarked hole requires resubscribing from the last contiguous position.
+pub(super) fn convert(
+  frame: ServerFrame,
+  id: &str,
+  cursor: &mut SessionCursor,
+  pending: &mut Vec<PendingPermission>,
+) -> Result<Option<BackendEvent>, MissingHistory> {
+  if !matches!(&frame, ServerFrame::Event { host_session_id: Some(session), .. } if session == id) {
+    return Ok(None);
+  }
+  let progress = cursor.record(&frame);
+  let ServerFrame::Event { payload, .. } = frame else {
+    return Ok(None);
+  };
+  match (progress, payload) {
+    (Progress::Duplicate | Progress::Untracked, _) | (_, EventPayload::Heartbeat) => Ok(None),
+    (
+      Progress::Gap { .. },
+      EventPayload::ReplayGap {
+        earliest_available_seq,
+        ..
+      },
+    ) => {
+      // The gap marker and the first retained frame share the same sequence.
+      cursor.reset(id, earliest_available_seq.saturating_sub(1));
+      Ok(Some(BackendEvent::ReplayGap {
+        pending_permissions: std::mem::take(pending),
+      }))
+    }
+    (Progress::Gap { .. }, _) => Err(MissingHistory),
+    (
+      Progress::Applied,
+      EventPayload::PermissionResolved {
+        request_id,
+        outcome,
+        option_id,
+      },
+    ) => Ok(Some(BackendEvent::PermissionResolved {
+      request_id,
+      outcome,
+      option_id,
+    })),
+    (Progress::Applied, payload) => Ok(convert_acp(payload).map(BackendEvent::Acp)),
+  }
+}
+
+#[derive(Debug)]
+pub(super) struct MissingHistory;
+
+fn convert_acp(payload: EventPayload) -> Option<AcpEvent> {
   Some(match payload {
     EventPayload::Initialized {
       agent_name,
@@ -105,29 +189,13 @@ pub(super) fn convert(payload: EventPayload) -> Option<AcpEvent> {
       title,
       options,
       diffs,
-    } => {
-      let options = options
-        .into_iter()
-        .filter_map(|option| {
-          let kind = match option.kind.as_str() {
-            "allow_once" => PermissionOptionKind::AllowOnce,
-            "allow_always" => PermissionOptionKind::AllowAlways,
-            "reject_once" => PermissionOptionKind::RejectOnce,
-            "reject_always" => PermissionOptionKind::RejectAlways,
-            // Never offer an option whose authorization scope we don't understand.
-            _ => return None,
-          };
-          Some(PermissionOption::new(option.option_id, option.name, kind))
-        })
-        .collect();
-      AcpEvent::PermissionRequested {
-        request_id,
-        tool_call_id: tool_call_id.into(),
-        title,
-        options,
-        diffs: file_diffs(diffs),
-      }
-    }
+    } => permission_request(PendingPermission {
+      request_id,
+      tool_call_id,
+      title,
+      options,
+      diffs,
+    }),
     EventPayload::TurnEnded { stop_reason } => AcpEvent::TurnEnded {
       stop_reason: match stop_reason.as_str() {
         "max_tokens" => StopReason::MaxTokens,
@@ -171,7 +239,7 @@ mod tests {
   #[test]
   fn initialization_hides_remote_history_capabilities() {
     assert_eq!(
-      convert(EventPayload::Initialized {
+      convert_acp(EventPayload::Initialized {
         agent_name: Some("Agent".into()),
         agent_version: Some("1.2".into()),
         can_load_sessions: true,
@@ -186,7 +254,7 @@ mod tests {
       })
     );
     assert_eq!(
-      convert(EventPayload::SessionStarted {
+      convert_acp(EventPayload::SessionStarted {
         session_id: "agent-id".into()
       }),
       Some(AcpEvent::SessionStarted {
@@ -231,14 +299,14 @@ mod tests {
         AcpEvent::Error("failed".into()),
       ),
     ] {
-      assert_eq!(convert(payload), Some(event));
+      assert_eq!(convert_acp(payload), Some(event));
     }
   }
 
   #[test]
   fn preserves_tool_fields_and_optional_update_diffs() {
     assert_eq!(
-      convert(EventPayload::ToolCall {
+      convert_acp(EventPayload::ToolCall {
         id: "call".into(),
         title: "Write".into(),
         kind: "edit".into(),
@@ -258,7 +326,7 @@ mod tests {
       })
     );
     assert_eq!(
-      convert(EventPayload::ToolCallUpdate {
+      convert_acp(EventPayload::ToolCallUpdate {
         id: "call".into(),
         title: None,
         kind: Some("execute".into()),
@@ -284,7 +352,7 @@ mod tests {
       })
     );
     assert_eq!(
-      convert(EventPayload::ToolCallUpdate {
+      convert_acp(EventPayload::ToolCallUpdate {
         id: "call".into(),
         title: Some("Failed".into()),
         kind: None,
@@ -322,7 +390,7 @@ mod tests {
       })
       .collect();
     assert_eq!(
-      convert(EventPayload::PermissionRequested {
+      convert_acp(EventPayload::PermissionRequested {
         request_id: 17,
         tool_call_id: "write".into(),
         title: "Write file".into(),
@@ -352,7 +420,7 @@ mod tests {
       ("cancelled", StopReason::Cancelled),
     ] {
       assert_eq!(
-        convert(EventPayload::TurnEnded {
+        convert_acp(EventPayload::TurnEnded {
           stop_reason: wire.into()
         }),
         Some(AcpEvent::TurnEnded { stop_reason })
@@ -366,31 +434,91 @@ mod tests {
       ExitReason::LoadFailed,
     ] {
       assert_eq!(
-        convert(EventPayload::Exited { reason }),
+        convert_acp(EventPayload::Exited { reason }),
         Some(AcpEvent::Exited)
       );
     }
   }
 
   #[test]
-  fn ignores_control_and_saved_session_events() {
-    for payload in [
-      EventPayload::Heartbeat,
-      EventPayload::PermissionResolved {
+  fn cursor_filters_duplicates_and_tracks_only_session_heartbeats() {
+    let mut cursor = SessionCursor::default();
+    let mut map = |session: Option<&str>, seq, payload| {
+      convert(
+        ServerFrame::Event {
+          host_session_id: session.map(str::to_owned),
+          seq,
+          payload,
+        },
+        "s",
+        &mut cursor,
+        &mut vec![],
+      )
+      .unwrap()
+    };
+    assert_eq!(map(None, 90, EventPayload::Heartbeat), None);
+    assert_eq!(map(Some("s"), 1, EventPayload::Heartbeat), None);
+    let chunk = EventPayload::AgentMessageChunk { text: "one".into() };
+    assert_eq!(
+      map(Some("s"), 2, chunk.clone()),
+      Some(BackendEvent::Acp(AcpEvent::AgentMessageChunk("one".into())))
+    );
+    assert_eq!(map(Some("s"), 2, chunk), None);
+    assert_eq!(
+      map(
+        Some("s"),
+        3,
+        EventPayload::SessionLoaded {
+          session_id: "saved".into()
+        }
+      ),
+      None
+    );
+    assert_eq!(cursor.after_seq("s"), Some(3));
+  }
+
+  #[test]
+  fn gap_supplies_snapshot_and_preserves_first_retained_resolution() {
+    let mut cursor = SessionCursor::default();
+    cursor.reset("s", 1);
+    let mut pending = vec![PendingPermission {
+      request_id: 2,
+      tool_call_id: "write".into(),
+      title: "Write file".into(),
+      options: vec![],
+      diffs: vec![wire_diff()],
+    }];
+    let frame = |payload| ServerFrame::Event {
+      host_session_id: Some("s".into()),
+      seq: 7,
+      payload,
+    };
+    let gap = frame(EventPayload::ReplayGap {
+      requested_after_seq: 1,
+      earliest_available_seq: 7,
+      latest_seq: 9,
+    });
+    let expected = BackendEvent::ReplayGap {
+      pending_permissions: pending.clone(),
+    };
+    assert_eq!(
+      convert(gap, "s", &mut cursor, &mut pending).unwrap(),
+      Some(expected)
+    );
+    assert_eq!(cursor.after_seq("s"), Some(6));
+    let resolved = frame(EventPayload::PermissionResolved {
+      request_id: 1,
+      outcome: PermissionOutcome::Selected,
+      option_id: Some("ok".into()),
+    });
+    assert_eq!(
+      convert(resolved, "s", &mut cursor, &mut pending).unwrap(),
+      Some(BackendEvent::PermissionResolved {
         request_id: 1,
         outcome: PermissionOutcome::Selected,
         option_id: Some("ok".into()),
-      },
-      EventPayload::ReplayGap {
-        requested_after_seq: 1,
-        earliest_available_seq: 7,
-        latest_seq: 9,
-      },
-      EventPayload::SessionLoaded {
-        session_id: "saved".into(),
-      },
-    ] {
-      assert_eq!(convert(payload), None);
-    }
+      })
+    );
+    assert_eq!(cursor.after_seq("s"), Some(7));
   }
 }

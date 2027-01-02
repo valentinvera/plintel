@@ -11,7 +11,6 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
@@ -19,8 +18,6 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
@@ -49,6 +46,7 @@ import dev.valentinvera.plintel.R
 import dev.valentinvera.plintel.domain.ActiveSession
 import dev.valentinvera.plintel.domain.Project
 import dev.valentinvera.plintel.navigation.Screen
+import dev.valentinvera.plintel.ui.NavigationCard
 import dev.valentinvera.plintel.ui.agentLabel
 import dev.valentinvera.plintel.ui.stateLabel
 
@@ -58,6 +56,8 @@ fun HostDetailScreen(
     onBack: () -> Unit,
     hostId: String,
     onOpenConversation: (Screen.Conversation) -> Unit,
+    selectedProjectPath: String? = null,
+    selectedHostSessionId: String? = null,
 ) {
     val uiState = viewModel.uiState.collectAsStateWithLifecycle().value
     val createProjectState by viewModel.createProjectState.collectAsStateWithLifecycle()
@@ -127,6 +127,8 @@ fun HostDetailScreen(
                 else -> {
                     DetailContent(
                         uiState = uiState,
+                        selectedProjectPath = selectedProjectPath,
+                        selectedHostSessionId = selectedHostSessionId,
                         onCreateProject = { showCreateProject = true },
                         onOpenPath = { showOpenPath = true },
                         onOpenProject = { project ->
@@ -210,6 +212,8 @@ private fun DetailErrorState(message: String, onRetry: () -> Unit) {
 @Composable
 private fun DetailContent(
     uiState: HostDetailUiState,
+    selectedProjectPath: String?,
+    selectedHostSessionId: String?,
     onCreateProject: () -> Unit,
     onOpenPath: () -> Unit,
     onOpenProject: (Project) -> Unit,
@@ -239,7 +243,11 @@ private fun DetailContent(
             item { EmptySectionText(stringResource(R.string.projects_empty)) }
         } else {
             items(uiState.projects, key = { it.path }) { project ->
-                ProjectRow(project = project, onClick = { onOpenProject(project) })
+                ProjectRow(
+                    project = project,
+                    isSelected = selectedHostSessionId == null && project.path == selectedProjectPath,
+                    onClick = { onOpenProject(project) },
+                )
             }
         }
 
@@ -254,7 +262,11 @@ private fun DetailContent(
             item { EmptySectionText(stringResource(R.string.sessions_empty)) }
         } else {
             items(uiState.sessions, key = { it.hostSessionId }) { session ->
-                SessionRow(session = session, onClick = { onOpenSession(session) })
+                SessionRow(
+                    session = session,
+                    isSelected = session.hostSessionId == selectedHostSessionId,
+                    onClick = { onOpenSession(session) },
+                )
             }
         }
     }
@@ -280,16 +292,13 @@ private fun EmptySectionText(message: String) {
 }
 
 @Composable
-private fun ProjectRow(project: Project, onClick: () -> Unit) {
-    Card(
+private fun ProjectRow(project: Project, isSelected: Boolean, onClick: () -> Unit) {
+    NavigationCard(
+        isSelected = isSelected,
         onClick = onClick,
         modifier = Modifier
             .fillMaxWidth()
             .testTag("project_${project.path}"),
-        colors = CardDefaults.cardColors(
-            containerColor = MaterialTheme.colorScheme.surface,
-            contentColor = MaterialTheme.colorScheme.onSurface,
-        ),
     ) {
         Column(modifier = Modifier.padding(16.dp)) {
             Text(text = project.name, style = MaterialTheme.typography.titleSmall)
@@ -304,16 +313,13 @@ private fun ProjectRow(project: Project, onClick: () -> Unit) {
 }
 
 @Composable
-private fun SessionRow(session: ActiveSession, onClick: () -> Unit) {
-    Card(
+private fun SessionRow(session: ActiveSession, isSelected: Boolean, onClick: () -> Unit) {
+    NavigationCard(
+        isSelected = isSelected,
         onClick = onClick,
         modifier = Modifier
             .fillMaxWidth()
             .testTag("session_${session.hostSessionId}"),
-        colors = CardDefaults.cardColors(
-            containerColor = MaterialTheme.colorScheme.surface,
-            contentColor = MaterialTheme.colorScheme.onSurface,
-        ),
     ) {
         Row(
             modifier = Modifier

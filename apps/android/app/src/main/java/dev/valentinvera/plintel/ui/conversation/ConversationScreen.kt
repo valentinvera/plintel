@@ -2,7 +2,10 @@
 
 package dev.valentinvera.plintel.ui.conversation
 
+import androidx.compose.foundation.LocalIndication
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -16,6 +19,16 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.isAltPressed
+import androidx.compose.ui.input.key.isCtrlPressed
+import androidx.compose.ui.input.key.isMetaPressed
+import androidx.compose.ui.input.key.isShiftPressed
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
@@ -27,10 +40,19 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.valentinvera.plintel.R
 import dev.valentinvera.plintel.domain.*
 import dev.valentinvera.plintel.ui.agentLabel
+import dev.valentinvera.plintel.ui.isHoveredOrFocused
+import dev.valentinvera.plintel.ui.shouldSubmitComposerOnEnter
 import dev.valentinvera.plintel.ui.stateLabel
 
+internal val ConversationContentWidth = 820.dp
+
 @Composable
-fun ConversationScreen(projectName: String, viewModel: ConversationViewModel, onBack: () -> Unit) {
+fun ConversationScreen(
+  projectName: String,
+  viewModel: ConversationViewModel,
+  onBack: () -> Unit,
+  showBackButton: Boolean = true,
+) {
   val state = viewModel.uiState.collectAsStateWithLifecycle().value
   val lifecycle = LocalLifecycleOwner.current.lifecycle
   DisposableEffect(lifecycle, viewModel) {
@@ -46,7 +68,7 @@ fun ConversationScreen(projectName: String, viewModel: ConversationViewModel, on
   }
 
   Scaffold(
-    topBar = { ConversationBar(projectName, state, viewModel, onBack) },
+    topBar = { ConversationBar(projectName, state, viewModel, onBack, showBackButton) },
     bottomBar = {
       if (state.snapshot != null && state.status != SessionState.EXITED) Composer(state, viewModel)
     },
@@ -86,13 +108,16 @@ private fun ConversationBar(
   state: ConversationUiState,
   viewModel: ConversationViewModel,
   onBack: () -> Unit,
+  showBackButton: Boolean,
 ) {
   var menu by remember { mutableStateOf(false) }
   var confirmStop by rememberSaveable(state.snapshot?.hostSessionId) { mutableStateOf(false) }
   TopAppBar(
     navigationIcon = {
-      IconButton(onClick = onBack, modifier = Modifier.testTag("back")) {
-        Icon(Icons.AutoMirrored.Filled.ArrowBack, stringResource(R.string.back))
+      if (showBackButton) {
+        IconButton(onClick = onBack, modifier = Modifier.testTag("back")) {
+          Icon(Icons.AutoMirrored.Filled.ArrowBack, stringResource(R.string.back))
+        }
       }
     },
     title = {
@@ -183,7 +208,18 @@ private fun SessionDialogs(state: ConversationUiState, viewModel: ConversationVi
 
 @Composable
 private fun Choice(title: String, detail: String?, tag: String, onClick: () -> Unit) {
-  Column(Modifier.fillMaxWidth().testTag(tag).clickable(onClick = onClick).padding(vertical = 14.dp)) {
+  val interactions = remember { MutableInteractionSource() }
+  val tint = if (interactions.isHoveredOrFocused()) {
+    MaterialTheme.colorScheme.onSurface.copy(alpha = 0.06f)
+  } else {
+    Color.Transparent
+  }
+  Column(
+    Modifier.fillMaxWidth().testTag(tag)
+      .background(tint, MaterialTheme.shapes.small)
+      .clickable(interactionSource = interactions, indication = LocalIndication.current, onClick = onClick)
+      .padding(vertical = 14.dp),
+  ) {
     Text(title, style = MaterialTheme.typography.titleSmall)
     if (!detail.isNullOrBlank()) Text(detail, style = MaterialTheme.typography.bodySmall)
   }
@@ -230,9 +266,11 @@ private fun Banner(text: String, action: String? = null, onClick: () -> Unit = {
 
 @Composable
 private fun Composer(state: ConversationUiState, viewModel: ConversationViewModel) {
+  val canSend = state.canSend && state.composer.isNotBlank()
   Surface {
     Row(
-      Modifier.fillMaxWidth().navigationBarsPadding().imePadding().padding(12.dp),
+      Modifier.fillMaxWidth().navigationBarsPadding().imePadding().padding(12.dp)
+        .wrapContentWidth().widthIn(max = ConversationContentWidth).fillMaxWidth(),
       horizontalArrangement = Arrangement.spacedBy(6.dp),
       verticalAlignment = Alignment.Bottom,
     ) {
@@ -240,7 +278,19 @@ private fun Composer(state: ConversationUiState, viewModel: ConversationViewMode
         value = state.composer,
         onValueChange = viewModel::editComposer,
         placeholder = { Text("Message agent…", maxLines = 1, overflow = TextOverflow.Ellipsis) },
-        modifier = Modifier.weight(1f).testTag("composer_input"),
+        modifier = Modifier.weight(1f).testTag("composer_input").onPreviewKeyEvent { event ->
+          val submit = shouldSubmitComposerOnEnter(
+            isKeyDown = event.type == KeyEventType.KeyDown,
+            isEnterKey = event.key == Key.Enter || event.key == Key.NumPadEnter,
+            isShiftPressed = event.isShiftPressed,
+            isCtrlPressed = event.isCtrlPressed,
+            isAltPressed = event.isAltPressed,
+            isMetaPressed = event.isMetaPressed,
+            canSend = canSend,
+          )
+          if (submit) viewModel.sendPrompt(state.composer)
+          submit
+        },
         maxLines = 5,
         shape = RoundedCornerShape(16.dp),
       )
@@ -253,7 +303,7 @@ private fun Composer(state: ConversationUiState, viewModel: ConversationViewMode
       }
       FilledIconButton(
         onClick = { viewModel.sendPrompt(state.composer) },
-        enabled = state.canSend && state.composer.isNotBlank(),
+        enabled = canSend,
         modifier = Modifier.testTag("send_prompt"),
       ) { Icon(Icons.AutoMirrored.Filled.Send, "Send") }
     }

@@ -41,7 +41,9 @@ internal fun Transcript(
   LaunchedEffect(snapshot.items.size) {
     if (following && !list.isScrollInProgress) list.scrollToItem(0)
   }
-  Box(Modifier.fillMaxSize()) {
+  BoxWithConstraints(Modifier.fillMaxSize()) {
+    // Keep the gutters inside the scrollable viewport.
+    val gutter = maxOf(16.dp, (maxWidth - ConversationContentWidth) / 2)
     if (snapshot.items.isEmpty()) {
       Text(
         when (snapshot.status) {
@@ -60,7 +62,7 @@ internal fun Transcript(
       state = list,
       modifier = Modifier.fillMaxSize().testTag("transcript"),
       reverseLayout = true,
-      contentPadding = PaddingValues(16.dp),
+      contentPadding = PaddingValues(horizontal = gutter, vertical = 16.dp),
       verticalArrangement = Arrangement.spacedBy(12.dp, Alignment.Top),
     ) {
       items(snapshot.items.asReversed(), key = { it.itemKey() }) { item ->

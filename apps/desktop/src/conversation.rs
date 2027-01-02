@@ -460,7 +460,10 @@ impl Conversation {
         self.append_thought(&text);
         EventEffect::None
       }
-      AcpEvent::SessionStarted { .. } => EventEffect::None,
+      AcpEvent::SessionStarted { .. }
+      | AcpEvent::PermissionsCancelled
+      | AcpEvent::TurnFailed
+      | AcpEvent::LoadFailed => EventEffect::None,
       AcpEvent::SessionCleared => {
         self.items.clear();
         self.status = SessionStatus::Ready;
@@ -832,6 +835,8 @@ mod tests {
       agent_name: None,
       agent_version: None,
       auth_methods: Vec::new(),
+      can_load_sessions: false,
+      can_list_sessions: false,
     }
   }
 

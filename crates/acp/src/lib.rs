@@ -60,6 +60,8 @@ pub enum AcpEvent {
     agent_name: Option<String>,
     agent_version: Option<String>,
     auth_methods: Vec<AuthMethod>,
+    can_load_sessions: bool,
+    can_list_sessions: bool,
   },
   /// The first prompt created a session and its turn is still running.
   SessionStarted {
@@ -100,6 +102,12 @@ pub enum AcpEvent {
     options: Vec<PermissionOption>,
     diffs: Vec<FileDiff>,
   },
+  /// All earlier permission requests have been cancelled by the worker.
+  PermissionsCancelled,
+  /// The following Error or AuthRequired ends the current turn.
+  TurnFailed,
+  /// The following Error or AuthRequired ends the current load attempt.
+  LoadFailed,
   TurnEnded {
     stop_reason: StopReason,
   },

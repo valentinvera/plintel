@@ -61,7 +61,7 @@ impl Transcript {
     let items = &mut snapshot.items;
     let id = items.len() as u64;
     match payload {
-      Payload::Heartbeat => {}
+      Payload::Heartbeat | Payload::Notification { .. } => {}
       Payload::Initialized { .. } => {
         if snapshot.status == State::Starting {
           snapshot.status = State::Ready;

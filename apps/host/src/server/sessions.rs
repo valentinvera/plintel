@@ -1,6 +1,7 @@
 //! Detached ACP workers and ordered, resumable WebSocket subscriptions.
 
 mod events;
+mod notifications;
 mod saved;
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -75,6 +76,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 pub(super) struct SessionManager {
+  notifications: Arc<Mutex<notifications::Hub>>,
   entries: Mutex<Vec<SharedSession>>,
   slots: Arc<Semaphore>,
   listings: Semaphore,
@@ -93,6 +95,7 @@ impl SessionManager {
   pub(super) fn new(launcher: Launcher, limits: ReplayLimits, max_sessions: usize) -> Self {
     Self {
       entries: Mutex::default(),
+      notifications: Arc::default(),
       slots: Arc::new(Semaphore::new(max_sessions)),
       listings: Semaphore::new(2),
       loads: Mutex::default(),
@@ -199,6 +202,8 @@ impl SessionManager {
     Ok((
       Session {
         info,
+        notifications: self.notifications.clone(),
+        failure: notifications::Failure::None,
         client,
         slot: Some(slot),
         history: History::new(self.limits),
@@ -314,6 +319,8 @@ pub(super) enum Command {
 
 struct Session {
   info: SessionInfo,
+  notifications: Arc<Mutex<notifications::Hub>>,
+  failure: notifications::Failure,
   client: AcpClient,
   slot: Option<OwnedSemaphorePermit>,
   history: History,
@@ -416,6 +423,7 @@ impl Session {
         return;
       }
       AcpEvent::TurnFailed => {
+        self.failure = notifications::Failure::Turn;
         self.cancel_pending();
         self.ready();
         return;
@@ -478,6 +486,9 @@ impl Session {
   }
 
   fn publish(&mut self, payload: EventPayload) {
+    if let Some(notification) = notifications::convert(&self.info, &payload, &mut self.failure) {
+      lock(&self.notifications).publish(notification);
+    }
     self.info.last_seq += 1;
     let seq = self.info.last_seq;
     let frame = Arc::new(ServerFrame::Event {
@@ -617,6 +628,7 @@ impl Drop for Subscription {
 }
 
 pub(super) struct ConnectionSubs {
+  pub(super) notifications: Option<tokio::sync::broadcast::Receiver<Arc<ServerFrame>>>,
   subscriber: Subscriber,
   subscriptions: HashMap<String, Subscription>,
   pub(super) replay: Vec<Arc<ServerFrame>>,
@@ -626,6 +638,7 @@ impl ConnectionSubs {
   pub(super) fn new(events: mpsc::Sender<LiveEvent>, overflow: mpsc::Sender<()>) -> Self {
     Self {
       subscriber: Subscriber { events, overflow },
+      notifications: None,
       subscriptions: HashMap::new(),
       replay: Vec::new(),
     }

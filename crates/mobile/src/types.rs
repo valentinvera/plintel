@@ -137,7 +137,9 @@ impl From<wire::ExitReason> for MobileExitReason {
       wire::ExitReason::Stopped => Self::Stopped,
       wire::ExitReason::Idle => Self::Idle,
       wire::ExitReason::Shutdown => Self::Shutdown,
-      wire::ExitReason::AgentExited => Self::AgentExited,
+      // Keep the Kotlin gateway's exhaustive enum compatible. Both indicate
+      // an unexpected agent exit, with finer detail on the host feed.
+      wire::ExitReason::AgentExited | wire::ExitReason::Error => Self::AgentExited,
       wire::ExitReason::LoadFailed => Self::LoadFailed,
     }
   }

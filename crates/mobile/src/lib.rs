@@ -1,12 +1,16 @@
 uniffi::setup_scaffolding!();
 
 mod error;
+mod notifications;
 mod stream;
 mod transcript;
 mod types;
+mod watcher;
 
 pub use error::MobileError;
+pub use notifications::*;
 pub use types::*;
+pub use watcher::HostWatcher;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};

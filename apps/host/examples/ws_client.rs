@@ -1,4 +1,5 @@
 //! Live smoke client. Use --listen before the URL to follow a turn.
+//! Use `notifications URL` to follow all sessions' notifications until Ctrl+C.
 
 //! With --listen --permission allow|reject|ask, answer each request once.
 //! session_subscribed.pending_permissions is authoritative through last_seq,
@@ -19,9 +20,11 @@ use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest, http::H
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), &'static str> {
   let mut args = env::args().skip(1);
-  let usage = "Usage: ws_client [--listen [--permission allow|reject|ask]] URL [JSON ...]";
+  let usage =
+    "Usage: ws_client [notifications | --listen [--permission allow|reject|ask]] URL [JSON ...]";
   let first = args.next().ok_or(usage)?;
-  let listen = first == "--listen";
+  let notifications = first == "notifications";
+  let listen = notifications || first == "--listen";
   let mut url = if listen {
     args.next().ok_or(usage)?
   } else {
@@ -57,11 +60,21 @@ async fn main() -> Result<(), &'static str> {
       protocol_version: PROTOCOL_VERSION,
       client_name: "ws_client".into(),
     },
-    RequestPayload::HostInfo,
+    if notifications {
+      RequestPayload::NotificationsSubscribe { after_seq: None }
+    } else {
+      RequestPayload::HostInfo
+    },
     RequestPayload::ProjectsList,
     RequestPayload::AgentsList,
   ];
-  let count = if listen { 1 } else { defaults.len() };
+  let count = if notifications {
+    2
+  } else if listen {
+    1
+  } else {
+    defaults.len()
+  };
   let frames = defaults
     .into_iter()
     .take(count)

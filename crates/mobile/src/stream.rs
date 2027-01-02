@@ -284,7 +284,7 @@ impl Worker {
       .name("plintel-mobile".into())
       .spawn(move || worker.run(endpoint, stream, signal))
       .map_err(|error| MobileError::Connect {
-        message: error.kind().to_string(),
+        detail: error.kind().to_string(),
       })?;
     Ok(Self {
       session,

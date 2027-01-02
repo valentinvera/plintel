@@ -11,6 +11,7 @@ Do not initialize Git, add, commit, push, or create or change remotes without ex
 - One monorepo: a Cargo workspace with `apps/desktop`, `apps/host`, `crates/core`, `crates/ui`, `crates/agents`, `crates/acp`, `crates/client`, and `crates/mobile`. **No Turborepo, pnpm, or npm as package managers.** Do not add lockfiles from other package managers.
 - Rust **1.101.0**, 2024 edition; `gpui-kit = "=1.1.0"`, snapshot aligned by Kit. No Zed git GPUI and no mixing snapshots.
 - `apps/desktop` (`plintel-app`): desktop startup, main window, and all GPUI views; the binary remains `plintel`.
+- `apps/android` is the Kotlin/Compose client. Run `just android-core` after UniFFI changes. Keep generated bindings and native libraries out of version control.
 - `apps/host` (`plintel-host`) runs the headless HTTP and WebSocket daemon and handles pairing and status. Only `apps/host` is authorized to use Tokio. Use the current-thread runtime.
 - `crates/core` (`plintel-core`) shares recent projects, agent launch configuration, and the wire protocol. Keep it independent of GPUI, Tokio, and Axum.
 - `crates/ui` (`plintel-ui`): the design system. shadcn/ui **Nova** style with the exact shadcn neutral tokens, the Geist font, and thin Plintel-API components that delegate to the four UI libraries. All GPUI code sits behind the `desktop` feature. Application code imports UI only from `plintel_ui`.
@@ -28,6 +29,8 @@ bun install --frozen-lockfile
 just check          # fmt-check + headless Rust/Clippy + JS/JSON lint
 just check-desktop  # separate: depends on native libraries
 just test           # Rust tests: headless + plintel-ui desktop tests
+just android-core   # build plintel-mobile and generate Kotlin bindings (x86_64 by default)
+just android-debug  # build the core, test, lint and assemble the debug APK
 just fmt-check
 just lint
 ```

@@ -12,9 +12,19 @@ use plintel_agents::{
   AdapterStatus, AgentKind, DetectEnv, Detection, LoginStatus, detect_all, find_bun,
   install_adapter, login_status, start_login,
 };
+use plintel_client::hosts::{
+  HostStatus, SavedHost, SavedHosts, failure_message, host_status, probe,
+};
+use plintel_client::{HostAddress, PairingToken};
 use plintel_core::agent_launch::{AgentLaunch, choose_agent, launchable_agents};
+use plintel_core::protocol::ResponsePayload;
 use plintel_core::recent_projects::RecentProjects;
 use plintel_ui::components::button::{Button, ButtonSize, ButtonVariant};
+use plintel_ui::components::dialog::{
+  Dialog, DialogHandle, dialog, dialog_close, dialog_description, dialog_footer, dialog_header,
+  dialog_popup, dialog_title,
+};
+use plintel_ui::components::input::{Input, InputState};
 use plintel_ui::components::scroll_area::ScrollArea;
 use plintel_ui::components::tabs::{Tab, Tabs};
 use plintel_ui::components::tooltip::Tooltip;
@@ -154,10 +164,23 @@ pub(super) struct StartScreen {
   project_error: Option<&'static str>,
   pending_save: Option<Task<()>>,
   save_failed: bool,
+  hosts: Option<io::Result<SavedHosts>>,
+  host_statuses: HashMap<String, HostStatus>,
+  host_checks: HashMap<String, Task<()>>,
+  host_save_failed: bool,
+  pending_host_save: Option<Task<()>>,
+  add_dialog: DialogHandle,
+  add_name: Entity<InputState>,
+  add_address: Entity<InputState>,
+  add_token: Entity<InputState>,
+  add_error: Option<&'static str>,
+  add_connecting: bool,
+  remove_dialog: DialogHandle,
+  remove_target: Option<String>,
 }
 
 impl StartScreen {
-  pub(super) fn new(mode: ThemeMode, cx: &mut Context<Self>) -> Self {
+  pub(super) fn new(mode: ThemeMode, window: &mut Window, cx: &mut Context<Self>) -> Self {
     Self::scan_agents(cx);
 
     let load = cx.background_spawn(async { RecentProjects::load() });
@@ -170,8 +193,20 @@ impl StartScreen {
     })
     .detach();
 
+    let load_hosts = cx.background_spawn(async { SavedHosts::load() });
+    cx.spawn(async move |view, cx| {
+      let hosts = load_hosts.await;
+      let _ = view.update(cx, |this, cx| {
+        this.hosts = Some(hosts);
+        this.check_hosts(cx);
+        cx.notify();
+      });
+    })
+    .detach();
+
     cx.on_app_quit(|this, _| {
       let pending = this.pending_save.take();
+      let host_save = this.pending_host_save.take();
       let login = this.logins.active.take();
       async move {
         if let Some(mut login) = login {
@@ -179,6 +214,9 @@ impl StartScreen {
           login.task.await;
         }
         if let Some(save) = pending {
+          save.await;
+        }
+        if let Some(save) = host_save {
           save.await;
         }
       }
@@ -202,6 +240,24 @@ impl StartScreen {
       project_error: None,
       pending_save: None,
       save_failed: false,
+      hosts: None,
+      host_statuses: HashMap::new(),
+      host_checks: HashMap::new(),
+      host_save_failed: false,
+      pending_host_save: None,
+      add_dialog: DialogHandle::new(false),
+      add_name: cx
+        .new(|cx| InputState::new(window, cx).placeholder("Optional, defaults to the host’s name")),
+      add_address: cx.new(|cx| InputState::new(window, cx).placeholder("host or host:port")),
+      add_token: cx.new(|cx| {
+        InputState::new(window, cx)
+          .placeholder("plt_…")
+          .masked(true)
+      }),
+      add_error: None,
+      add_connecting: false,
+      remove_dialog: DialogHandle::new(false),
+      remove_target: None,
     }
   }
 
@@ -375,6 +431,215 @@ impl StartScreen {
 
   fn selected_agent(&self) -> Option<&AgentLaunch> {
     choose_agent(&self.launchable, self.picked_agent)
+  }
+
+  fn check_hosts(&mut self, cx: &mut Context<Self>) {
+    let hosts = match &self.hosts {
+      Some(Ok(hosts)) => hosts.clone(),
+      _ => return,
+    };
+    for host in hosts.hosts() {
+      self.check_host(host.clone(), cx);
+    }
+  }
+
+  fn check_host(&mut self, host: SavedHost, cx: &mut Context<Self>) {
+    let id = host.id().to_owned();
+    let address = host.address().clone();
+    let token = host.token().clone();
+    const TIMEOUT: Duration = Duration::from_secs(5);
+    let probe_task = cx.background_spawn(async move { probe(address, token, TIMEOUT) });
+    let key = id.clone();
+    let check = cx.spawn(async move |view, cx| {
+      let result = probe_task.await;
+      let _ = view.update(cx, |this, cx| {
+        this.host_checks.remove(&id);
+        this.host_statuses.insert(id, host_status(&result));
+        cx.notify();
+      });
+    });
+    self.host_checks.insert(key, check);
+  }
+
+  fn open_add_host(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    self.add_error = None;
+    self.add_connecting = false;
+    self
+      .add_name
+      .update(cx, |name, cx| name.set_value("", window, cx));
+    self
+      .add_address
+      .update(cx, |address, cx| address.set_value("", window, cx));
+    self
+      .add_token
+      .update(cx, |token, cx| token.set_value("", window, cx));
+    self.add_dialog.open(window, cx);
+  }
+
+  fn submit_add_host(&mut self, cx: &mut Context<Self>) {
+    let name = self.add_name.read(cx).value().trim().to_owned();
+    let address_text = self.add_address.read(cx).value().trim().to_owned();
+    let token_text = self.add_token.read(cx).value().trim().to_owned();
+
+    let address = match address_text.parse::<HostAddress>() {
+      Ok(address) => address,
+      Err(_) => {
+        self.add_error = Some("Enter a valid host address.");
+        cx.notify();
+        return;
+      }
+    };
+    let token = match token_text.parse::<PairingToken>() {
+      Ok(token) => token,
+      Err(_) => {
+        self.add_error = Some("Enter a valid pairing token.");
+        cx.notify();
+        return;
+      }
+    };
+
+    self.add_connecting = true;
+    self.add_error = None;
+    cx.notify();
+
+    const TIMEOUT: Duration = Duration::from_secs(5);
+    let probe_task = cx.background_spawn({
+      let address = address.clone();
+      let token = token.clone();
+      async move { probe(address, token, TIMEOUT) }
+    });
+    cx.spawn(async move |view, cx| {
+      let result = probe_task.await;
+      let _ = view.update(cx, |this, cx| match result {
+        Ok(ResponsePayload::HostInfo { host_name, .. }) => {
+          let name = if name.is_empty() { host_name } else { name };
+          this.begin_add_host(name, address_text, token, cx);
+        }
+        Ok(_) => {
+          this.add_connecting = false;
+          this.add_error = Some("Unexpected response from host.");
+          cx.notify();
+        }
+        Err(error) => {
+          this.add_connecting = false;
+          this.add_error = Some(failure_message(&error));
+          cx.notify();
+        }
+      });
+    })
+    .detach();
+  }
+
+  fn begin_add_host(
+    &mut self,
+    name: String,
+    address: String,
+    token: PairingToken,
+    cx: &mut Context<Self>,
+  ) {
+    let mut next = match &self.hosts {
+      Some(Ok(hosts)) => hosts.clone(),
+      _ => SavedHosts::default(),
+    };
+    if let Err(error) = next.add(name, address, token) {
+      tracing::warn!(%error, "failed to add host");
+      self.add_connecting = false;
+      self.add_error = Some("Couldn't add this host.");
+      cx.notify();
+      return;
+    }
+    let previous = self.pending_host_save.take();
+    let save = cx.spawn(async move |view, cx| {
+      if let Some(previous) = previous {
+        previous.await;
+      }
+      let saved = cx.background_spawn(async move { next.save() }).await;
+      let _ = view.update_in(cx, |this, window, cx| {
+        this.add_connecting = false;
+        match saved {
+          Ok(()) => {
+            this.host_save_failed = false;
+            this.reset_add_dialog(window, cx);
+            this.add_dialog.close(window, cx);
+            this.reload_hosts(cx);
+          }
+          Err(error) => {
+            tracing::warn!(%error, "failed to save hosts");
+            this.host_save_failed = true;
+            this.add_error = Some("Couldn't save this host.");
+            cx.notify();
+          }
+        }
+      });
+    });
+    self.pending_host_save = Some(save);
+  }
+
+  fn reset_add_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    self.add_error = None;
+    self.add_connecting = false;
+    self
+      .add_name
+      .update(cx, |name, cx| name.set_value("", window, cx));
+    self
+      .add_address
+      .update(cx, |address, cx| address.set_value("", window, cx));
+    self
+      .add_token
+      .update(cx, |token, cx| token.set_value("", window, cx));
+  }
+
+  fn reload_hosts(&mut self, cx: &mut Context<Self>) {
+    let load = cx.background_spawn(async { SavedHosts::load() });
+    cx.spawn(async move |view, cx| {
+      let hosts = load.await;
+      let _ = view.update(cx, |this, cx| {
+        this.hosts = Some(hosts);
+        this.host_statuses.clear();
+        this.host_checks.clear();
+        this.check_hosts(cx);
+        cx.notify();
+      });
+    })
+    .detach();
+  }
+
+  fn request_remove_host(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+    self.remove_target = Some(id);
+    self.remove_dialog.open(window, cx);
+  }
+
+  fn confirm_remove_host(&mut self, cx: &mut Context<Self>) {
+    let Some(id) = self.remove_target.take() else {
+      return;
+    };
+    let mut next = match &self.hosts {
+      Some(Ok(hosts)) => hosts.clone(),
+      _ => SavedHosts::default(),
+    };
+    next.remove(&id);
+    let previous = self.pending_host_save.take();
+    let save = cx.spawn(async move |view, cx| {
+      if let Some(previous) = previous {
+        previous.await;
+      }
+      let saved = cx.background_spawn(async move { next.save() }).await;
+      let _ = view.update_in(cx, |this, window, cx| {
+        match saved {
+          Ok(()) => {
+            this.host_save_failed = false;
+            this.reload_hosts(cx);
+          }
+          Err(error) => {
+            tracing::warn!(%error, "failed to save hosts");
+            this.host_save_failed = true;
+          }
+        }
+        this.remove_dialog.close(window, cx);
+        cx.notify();
+      });
+    });
+    self.pending_host_save = Some(save);
   }
 
   fn card(&self) -> Div {
@@ -721,6 +986,229 @@ impl StartScreen {
     section.child(open)
   }
 
+  fn render_hosts(&self, cx: &Context<Self>) -> Div {
+    let add = Button::new("add-host")
+      .label("Add host")
+      .disabled(self.hosts.is_none())
+      .on_click(cx.listener(|this, _, window, cx| this.open_add_host(window, cx)));
+
+    let mut section = self
+      .card()
+      .child(
+        div()
+          .flex()
+          .items_center()
+          .justify_between()
+          .child(heading("hosts", "Hosts"))
+          .child(add),
+      )
+      .when(self.host_save_failed, |section| {
+        section.child(self.error("hosts-save-error", "Couldn’t save hosts."))
+      });
+
+    section = match &self.hosts {
+      None => section.child(self.status("hosts-loading", "Loading saved hosts…")),
+      Some(Err(_)) => section.child(self.error("hosts-load-error", "Couldn’t load saved hosts.")),
+      Some(Ok(hosts)) if hosts.hosts().is_empty() => {
+        section.child(self.status("hosts-empty", "No saved hosts yet."))
+      }
+      Some(Ok(hosts)) => {
+        for host in hosts.hosts() {
+          section = section.child(self.host_row(host, cx));
+        }
+        section
+      }
+    };
+    section
+  }
+
+  fn host_row(&self, host: &SavedHost, cx: &Context<Self>) -> Stateful<Div> {
+    let id = host.id().to_owned();
+    let name = host.name().to_owned();
+    let address = host.address_text().to_owned();
+    let connecting = self.host_checks.contains_key(&id);
+    let status = self.host_statuses.get(&id).copied();
+    let (label, color) = if connecting {
+      ("Connecting…", self.theme.warning)
+    } else {
+      match status {
+        Some(HostStatus::Online) => ("Online", self.theme.success),
+        Some(HostStatus::Unauthorized) => ("Unauthorized", self.theme.destructive),
+        Some(HostStatus::ProtocolMismatch) => ("Incompatible protocol", self.theme.destructive),
+        Some(HostStatus::Offline) => ("Offline", self.theme.muted_foreground),
+        None => ("Checking…", self.theme.muted_foreground),
+      }
+    };
+    let retry = host.clone();
+    let remove_id = id.clone();
+
+    div()
+      .id(format!("host-row-{id}"))
+      .role(Role::Group)
+      .aria_label(format!("{name}, {address}, {label}"))
+      .flex()
+      .flex_col()
+      .gap_1()
+      .py_1p5()
+      .child(
+        div()
+          .flex()
+          .items_center()
+          .gap_2()
+          .child(div().size_2().flex_shrink_0().rounded_full().bg(color))
+          .child(
+            div()
+              .flex()
+              .flex_col()
+              .min_w_0()
+              .flex_1()
+              .child(div().truncate().font_weight(FontWeight::MEDIUM).child(name))
+              .child(self.detail(address)),
+          )
+          .child(
+            self
+              .status(format!("host-status-{id}"), label)
+              .flex_shrink_0(),
+          )
+          .child(
+            Button::new(format!("host-retry-{id}"))
+              .variant(ButtonVariant::Outline)
+              .size(ButtonSize::Xs)
+              .label("Retry")
+              .disabled(connecting)
+              .on_click(cx.listener(move |this, _, _, cx| this.check_host(retry.clone(), cx))),
+          )
+          .child(
+            Button::new(format!("host-remove-{id}"))
+              .variant(ButtonVariant::Ghost)
+              .size(ButtonSize::Xs)
+              .label("Remove")
+              .disabled(connecting)
+              .on_click(cx.listener(move |this, _, window, cx| {
+                this.request_remove_host(remove_id.clone(), window, cx);
+              })),
+          ),
+      )
+  }
+
+  fn render_add_host_dialog(&self, window: &mut Window, cx: &mut Context<Self>) -> Dialog {
+    let popup = dialog_popup("add-host-dialog-popup", "Add host", cx)
+      .child(dialog_close("add-host-dialog-close", cx))
+      .child(
+        dialog_header(cx)
+          .child(dialog_title("add-host-dialog-title", cx).child("Add host"))
+          .child(
+            dialog_description("add-host-dialog-description", cx)
+              .child("Connect to a remote Plintel host to use its projects."),
+          ),
+      )
+      .child(self.dialog_field("add-host-name", "Name", &self.add_name, "Host name"))
+      .child(self.dialog_field(
+        "add-host-address",
+        "Address",
+        &self.add_address,
+        "Host address",
+      ))
+      .child(self.dialog_field(
+        "add-host-token",
+        "Pairing token",
+        &self.add_token,
+        "Pairing token",
+      ))
+      .when_some(self.add_error, |popup, message| {
+        popup.child(self.error("add-host-error", message))
+      })
+      .child(
+        dialog_footer(cx)
+          .child(
+            Button::new("add-host-cancel")
+              .variant(ButtonVariant::Outline)
+              .label("Cancel")
+              .disabled(self.add_connecting)
+              .on_click(cx.listener(|this, _, window, cx| {
+                this.add_error = None;
+                this.add_dialog.close(window, cx);
+              })),
+          )
+          .child(
+            Button::new("add-host-submit")
+              .label(if self.add_connecting {
+                "Connecting…"
+              } else {
+                "Add host"
+              })
+              .disabled(self.add_connecting)
+              .on_click(cx.listener(|this, _, _, cx| this.submit_add_host(cx))),
+          ),
+      );
+
+    dialog("add-host-dialog", &self.add_dialog, popup, window, cx)
+  }
+
+  fn render_remove_dialog(&self, window: &mut Window, cx: &mut Context<Self>) -> Dialog {
+    let name = self
+      .remove_target
+      .as_deref()
+      .and_then(|id| match &self.hosts {
+        Some(Ok(hosts)) => hosts.hosts().iter().find(|host| host.id() == id),
+        _ => None,
+      })
+      .map(|host| host.name().to_owned())
+      .unwrap_or_default();
+
+    let popup = dialog_popup("remove-host-dialog-popup", "Remove host", cx)
+      .child(dialog_close("remove-host-dialog-close", cx))
+      .child(
+        dialog_header(cx)
+          .child(dialog_title("remove-host-dialog-title", cx).child("Remove host"))
+          .child(
+            dialog_description("remove-host-dialog-description", cx)
+              .child(format!("Remove {name}? You can add it again later.")),
+          ),
+      )
+      .child(
+        dialog_footer(cx)
+          .child(
+            Button::new("remove-host-cancel")
+              .variant(ButtonVariant::Outline)
+              .label("Cancel")
+              .on_click(cx.listener(|this, _, window, cx| {
+                this.remove_target = None;
+                this.remove_dialog.close(window, cx);
+              })),
+          )
+          .child(
+            Button::new("remove-host-confirm")
+              .variant(ButtonVariant::Destructive)
+              .label("Remove")
+              .on_click(cx.listener(|this, _, _, cx| this.confirm_remove_host(cx))),
+          ),
+      );
+
+    dialog("remove-host-dialog", &self.remove_dialog, popup, window, cx)
+  }
+
+  fn dialog_field(
+    &self,
+    id: &'static str,
+    label: &'static str,
+    state: &Entity<InputState>,
+    aria_label: &'static str,
+  ) -> Div {
+    div()
+      .flex()
+      .flex_col()
+      .gap_1()
+      .child(
+        div()
+          .id(id)
+          .text_sm()
+          .font_weight(FontWeight::MEDIUM)
+          .child(label),
+      )
+      .child(Input::new(state).aria_label(aria_label))
+  }
+
   fn project_label(&self, path: &Path, id: impl Into<ElementId>) -> Div {
     let name = path
       .file_name()
@@ -836,9 +1324,10 @@ impl Render for StartScreen {
       .gap_6()
       .child(header)
       .child(self.render_projects(cx))
+      .child(self.render_hosts(cx))
       .child(self.render_agents(cx));
 
-    ScrollArea::new("start-screen", "Plintel")
+    let scroll = ScrollArea::new("start-screen", "Plintel")
       .size_full()
       .bg(self.theme.background)
       .text_color(self.theme.foreground)
@@ -851,7 +1340,13 @@ impl Render for StartScreen {
           .min_h(window.viewport_size().height)
           .p_6()
           .child(column),
-      )
+      );
+
+    div()
+      .size_full()
+      .child(scroll)
+      .child(self.render_add_host_dialog(window, cx))
+      .child(self.render_remove_dialog(window, cx))
   }
 }
 

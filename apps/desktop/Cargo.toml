@@ -13,6 +13,7 @@ default = []
 desktop = [
   "dep:futures",
   "dep:gpui-kit",
+  "dep:plintel-client",
   "dep:tracing",
   "dep:tracing-subscriber",
   "plintel-ui/desktop",
@@ -27,6 +28,7 @@ required-features = ["desktop"]
 futures = { workspace = true, optional = true }
 plintel-acp = { workspace = true }
 plintel-agents = { workspace = true }
+plintel-client = { workspace = true, optional = true }
 plintel-core.workspace = true
 plintel-ui = { workspace = true }
 similar = { workspace = true }

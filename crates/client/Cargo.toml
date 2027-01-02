@@ -10,9 +10,12 @@ workspace = true
 
 [dependencies]
 futures.workspace = true
+getrandom.workspace = true
+hex.workspace = true
 # Tungstenite traces raw upgrade headers and frames even for sensitive HeaderValues.
 log = { version = "=0.4.35", features = ["max_level_info"] }
 plintel-core.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 tungstenite.workspace = true
 

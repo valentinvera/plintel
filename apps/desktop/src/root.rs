@@ -1,9 +1,7 @@
 //! The window root: chooses between the start screen and a project view.
 
-use std::path::PathBuf;
-
 use gpui_kit::*;
-use plintel_core::agent_launch::AgentLaunch;
+use plintel_app::session_backend::SessionTarget;
 use plintel_ui::theme::ThemeMode;
 
 use crate::project_view::{ProjectView, ProjectViewEvent};
@@ -21,8 +19,7 @@ impl RootView {
   pub(super) fn new(mode: ThemeMode, window: &mut Window, cx: &mut Context<Self>) -> Self {
     let start = cx.new(|cx| StartScreen::new(mode, window, cx));
     let start_subscription = cx.subscribe_in(&start, window, |this, _, event, window, cx| {
-      let StartScreenEvent::OpenProject { path, agent } = event;
-      this.open_project(path.clone(), agent.clone(), window, cx);
+      this.open_project(event, window, cx);
     });
     Self {
       mode,
@@ -35,12 +32,29 @@ impl RootView {
 
   fn open_project(
     &mut self,
-    path: PathBuf,
-    agent: Option<AgentLaunch>,
+    event: &StartScreenEvent,
     window: &mut Window,
     cx: &mut Context<Self>,
   ) {
-    let project = cx.new(|cx| ProjectView::new(self.mode, path, agent, window, cx));
+    let (path, target) = match event {
+      StartScreenEvent::OpenProject { path, agent } => {
+        (path.clone(), agent.clone().map(SessionTarget::Local))
+      }
+      StartScreenEvent::OpenRemoteProject {
+        host_id,
+        host_name,
+        path,
+        preferred_agent,
+      } => (
+        path.into(),
+        Some(SessionTarget::Remote {
+          host_id: host_id.clone(),
+          host_name: host_name.clone(),
+          preferred_agent: *preferred_agent,
+        }),
+      ),
+    };
+    let project = cx.new(|cx| ProjectView::new(self.mode, path, target, window, cx));
     let subscription = cx.subscribe_in(
       &project,
       window,

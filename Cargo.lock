@@ -6698,8 +6698,11 @@ dependencies = [
  "plintel-agents",
  "plintel-client",
  "plintel-core",
+ "plintel-host",
  "plintel-ui",
+ "serde_json",
  "similar 3.3.0",
+ "tempfile",
  "tracing",
  "tracing-subscriber",
 ]
